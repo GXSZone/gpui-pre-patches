@@ -1,0 +1,6 @@
+[workspace]
+resolver = "3"
+members = [
+    "gpui-pre-wgpu",
+    "gpui-pre-linux",
+]
