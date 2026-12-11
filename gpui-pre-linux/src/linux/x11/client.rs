@@ -198,6 +198,7 @@ pub struct X11ClientState {
     pub(crate) pinch_scale: f32,
 
     pub(crate) gpu_context: GpuContext,
+    gpu_release_generation: u64,
     pub(crate) compositor_gpu: Option<CompositorGpuHint>,
 
     pub(crate) scale_factor: f32,
@@ -274,6 +275,49 @@ impl X11ClientStatePtr {
             state.cursor_hidden_window = None;
         }
         state.cursor_styles.remove(&x_window);
+        let schedule_gpu_release = if state.windows.is_empty()
+            && state.gpu_context.borrow().is_some()
+            && let Some(delay) = crate::linux::idle_gpu_release_delay()
+        {
+            state.gpu_release_generation = state.gpu_release_generation.wrapping_add(1);
+            let generation = state.gpu_release_generation;
+            let common = state.common.borrow();
+            Some((
+                delay,
+                generation,
+                common.foreground_executor.clone(),
+                common.background_executor.clone(),
+            ))
+        } else {
+            None
+        };
+        drop(state);
+
+        if let Some((delay, generation, foreground, background)) = schedule_gpu_release {
+            let weak_client = self.0.clone();
+            foreground
+                .spawn(async move {
+                    if !delay.is_zero() {
+                        background.timer(delay).await;
+                    }
+                    let Some(client) = weak_client.upgrade() else {
+                        return;
+                    };
+                    let released = {
+                        let state = client.borrow();
+                        if state.gpu_release_generation == generation && state.windows.is_empty() {
+                            state.gpu_context.borrow_mut().take()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(ctx) = released {
+                        drop(ctx);
+                        log::info!("Released idle WgpuContext after all X11 windows closed");
+                    }
+                })
+                .detach();
+        }
     }
 
     pub fn update_ime_position(&self, bounds: Bounds<Pixels>) {
@@ -520,6 +564,7 @@ impl X11Connection {
                 current_count: 0,
                 pinch_scale: 1.0,
                 gpu_context: Rc::new(RefCell::new(None)),
+                gpu_release_generation: 0,
                 compositor_gpu,
                 scale_factor,
 
@@ -1698,6 +1743,7 @@ impl X11Client {
         params: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
         let mut state = self.0.borrow_mut();
+        state.gpu_release_generation = state.gpu_release_generation.wrapping_add(1);
         let parent_window = state
             .keyboard_focused_window
             .and_then(|focused_window| state.windows.get(&focused_window))
@@ -1713,7 +1759,7 @@ impl X11Client {
         let atoms = state.atoms;
         let scale_factor = state.scale_factor;
         let appearance = state.common.borrow().appearance;
-        let compositor_gpu = state.compositor_gpu.take();
+        let compositor_gpu = state.compositor_gpu;
         let supports_xinput_gestures = state.supports_xinput_gestures;
         let is_bgr = state
             .resource_database

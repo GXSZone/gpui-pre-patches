@@ -40,8 +40,10 @@ impl DeviceErrorState {
         device.set_device_lost_callback({
             let errors = Arc::clone(&errors);
             move |reason, message| {
-                log::error!("wgpu device lost: reason={reason:?}, message={message}");
-                if reason != wgpu::DeviceLostReason::Destroyed {
+                if reason == wgpu::DeviceLostReason::Destroyed {
+                    log::debug!("wgpu device destroyed: message={message}");
+                } else {
+                    log::error!("wgpu device lost: reason={reason:?}, message={message}");
                     errors.lost.store(true, Ordering::Relaxed);
                 }
             }

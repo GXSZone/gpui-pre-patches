@@ -501,15 +501,10 @@ impl CosmicTextSystemState {
                 }
                 Ok((bitmap_size, image.data))
             }
-            swash::scale::image::Content::Mask => {
-                if params.subpixel_rendering {
-                    // We must always return RGBA data when subpixel rendering is requested.
-                    let expanded = image.data.iter().flat_map(|&a| [a, a, a, a]).collect();
-                    Ok((bitmap_size, expanded))
-                } else {
-                    Ok((bitmap_size, image.data))
-                }
-            }
+            swash::scale::image::Content::Mask => Ok((
+                bitmap_size,
+                expand_mask_glyph_bytes(image.data, params.subpixel_rendering, params.is_emoji),
+            )),
         }
     }
 
@@ -1193,6 +1188,22 @@ fn has_color_glyphs(db: &cosmic_text::fontdb::Database, id: cosmic_text::fontdb:
             .unwrap_or(false)
     })
     .unwrap_or(false)
+}
+
+/// Expands 1-bpp monochrome glyph masks to 4-bpp BGRA when targeting 4-bpp atlas textures
+/// (either subpixel coverage masks or polychrome emoji tiles falling back to `Source::Outline`).
+fn expand_mask_glyph_bytes(
+    mask: Vec<u8>,
+    subpixel_rendering: bool,
+    is_emoji: bool,
+) -> Vec<u8> {
+    if subpixel_rendering {
+        mask.iter().flat_map(|&a| [a, a, a, a]).collect()
+    } else if is_emoji {
+        mask.iter().flat_map(|&a| [0xff, 0xff, 0xff, a]).collect()
+    } else {
+        mask
+    }
 }
 
 #[cfg(test)]
@@ -1949,5 +1960,21 @@ mod tests {
         let covers = |_: FontId, _: char| true;
         let spans = compute_run_spans("anything", 3, 0, primary, &fb, &covers);
         assert!(spans.is_empty());
+    }
+
+    #[test]
+    fn expand_mask_glyph_bytes_expands_emoji_outline_fallback_to_4bpp() {
+        let mask_99 = vec![0x80u8; 99];
+
+        let mono = expand_mask_glyph_bytes(mask_99.clone(), false, false);
+        assert_eq!(mono.len(), 99);
+
+        let subpixel = expand_mask_glyph_bytes(mask_99.clone(), true, false);
+        assert_eq!(subpixel.len(), 396);
+        assert_eq!(&subpixel[..4], &[0x80, 0x80, 0x80, 0x80]);
+
+        let emoji_fallback = expand_mask_glyph_bytes(mask_99, false, true);
+        assert_eq!(emoji_fallback.len(), 396);
+        assert_eq!(&emoji_fallback[..4], &[0xff, 0xff, 0xff, 0x80]);
     }
 }

@@ -360,6 +360,7 @@ pub(crate) struct WaylandClientState {
     serial_tracker: SerialTracker,
     globals: Globals,
     pub gpu_context: GpuContext,
+    gpu_release_generation: u64,
     pub compositor_gpu: Option<CompositorGpuHint>,
     wl_seat: wl_seat::WlSeat, // TODO: Multi seat support
     wl_pointer: Option<wl_pointer::WlPointer>,
@@ -820,6 +821,50 @@ impl WaylandClientStatePtr {
         {
             state.cursor_hidden_window = Some(window);
         }
+        let schedule_gpu_release = if state.windows.is_empty()
+            && state.gpu_context.borrow().is_some()
+            && let Some(delay) = crate::linux::idle_gpu_release_delay()
+        {
+            state.gpu_release_generation = state.gpu_release_generation.wrapping_add(1);
+            let generation = state.gpu_release_generation;
+            let common = state.common.borrow();
+            Some((
+                delay,
+                generation,
+                common.foreground_executor.clone(),
+                common.background_executor.clone(),
+            ))
+        } else {
+            None
+        };
+        drop(state);
+        drop(closed_window);
+
+        if let Some((delay, generation, foreground, background)) = schedule_gpu_release {
+            let weak_client = self.0.clone();
+            foreground
+                .spawn(async move {
+                    if !delay.is_zero() {
+                        background.timer(delay).await;
+                    }
+                    let Some(client) = weak_client.upgrade() else {
+                        return;
+                    };
+                    let released = {
+                        let state = client.borrow();
+                        if state.gpu_release_generation == generation && state.windows.is_empty() {
+                            state.gpu_context.borrow_mut().take()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(ctx) = released {
+                        drop(ctx);
+                        log::info!("Released idle WgpuContext after all Wayland windows closed");
+                    }
+                })
+                .detach();
+        }
     }
 }
 
@@ -1065,6 +1110,7 @@ impl WaylandConnection {
             serial_tracker: SerialTracker::new(),
             globals,
             gpu_context,
+            gpu_release_generation: 0,
             compositor_gpu,
             wl_seat: seat,
             wl_pointer: None,
@@ -1312,6 +1358,7 @@ impl WaylandConnection {
         params: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
         let mut state = self.0.borrow_mut();
+        state.gpu_release_generation = state.gpu_release_generation.wrapping_add(1);
 
         // Popups name their parent explicitly. Other kinds are parented to the focused window.
         let (parent, popup_grab) = match &params.kind {
@@ -1348,7 +1395,7 @@ impl WaylandConnection {
         });
 
         let appearance = state.common.borrow().appearance;
-        let compositor_gpu = state.compositor_gpu.take();
+        let compositor_gpu = state.compositor_gpu;
 
         let (window, surface_id) = WaylandWindow::new(
             handle,
