@@ -532,7 +532,11 @@ impl X11Connection {
         let clipboard = Clipboard::new(display).context("Failed to initialize clipboard")?;
 
         let screen = &xcb_connection.setup().roots[x_root_index];
-        let compositor_gpu = detect_compositor_gpu(&xcb_connection, screen);
+        let compositor_gpu = if crate::linux::use_wgpu_renderer() {
+            detect_compositor_gpu(&xcb_connection, screen)
+        } else {
+            None
+        };
 
         let xcb_connection = Rc::new(xcb_connection);
 

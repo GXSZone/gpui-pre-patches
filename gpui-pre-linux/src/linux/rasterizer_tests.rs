@@ -1,0 +1,837 @@
+//! Unit and property-based pixel verification tests for [`super::SceneRasterizer`].
+
+use std::borrow::Cow;
+
+use anyhow::Result;
+use gpui::{
+    AtlasKey, AtlasTile, BorderStyle, Bounds, ColorSpace, ContentMask, Corners, DevicePixels,
+    Edges, FontId, GlyphId, Hsla, ImageId, MonochromeSprite, PaintedPath, PathBuilder, Pixels,
+    PlatformAtlas, Point, PolychromeSprite, Quad, Radians, RenderGlyphParams, RenderImageParams,
+    ScaledPixels, Scene, Shadow, Size, SpriteAnimationId, SubpixelSprite, TransformationMatrix,
+    Underline, checkerboard, hsla, linear_color_stop, linear_gradient, pattern_slash, point, px,
+    size,
+};
+
+use super::*;
+
+fn scaled_bounds(x: f32, y: f32, w: f32, h: f32) -> Bounds<ScaledPixels> {
+    Bounds {
+        origin: Point {
+            x: ScaledPixels(x),
+            y: ScaledPixels(y),
+        },
+        size: Size {
+            width: ScaledPixels(w),
+            height: ScaledPixels(h),
+        },
+    }
+}
+
+fn unpack_argb(pixel: u32) -> (u8, u8, u8, u8) {
+    (
+        ((pixel >> 24) & 0xFF) as u8,
+        ((pixel >> 16) & 0xFF) as u8,
+        ((pixel >> 8) & 0xFF) as u8,
+        (pixel & 0xFF) as u8,
+    )
+}
+
+fn assert_premultiplied_invariant(fb: &[u32]) {
+    for (idx, &px_val) in fb.iter().enumerate() {
+        let (a, r, g, b) = unpack_argb(px_val);
+        assert!(
+            r <= a && g <= a && b <= a,
+            "pixel {idx} ({px_val:#010x}) violated premultiplied invariant: A={a}, R={r}, G={g}, B={b}"
+        );
+    }
+}
+
+#[test]
+fn raw_background_abi_decodes_solid_linear_gradient_slash_and_checkerboard() {
+    let solid_bg: Background = gpui::red().into();
+    let raw_solid = decode_background(&solid_bg);
+    assert_eq!(raw_solid.tag, 0);
+    assert_eq!(raw_solid.solid, gpui::red());
+
+    let stop0 = linear_color_stop(hsla(0.1, 0.5, 0.4, 0.8), 0.15);
+    let stop1 = linear_color_stop(hsla(0.6, 0.8, 0.6, 0.9), 0.85);
+    let grad = linear_gradient(135.0, stop0, stop1).color_space(ColorSpace::Oklab);
+    let raw_grad = decode_background(&grad);
+    assert_eq!(raw_grad.tag, 1);
+    assert_eq!(raw_grad.color_space, 1);
+    assert!((raw_grad.gradient_angle_or_pattern_height - 135.0).abs() < 1e-6);
+    assert_eq!(raw_grad.colors[0], stop0);
+    assert_eq!(raw_grad.colors[1], stop1);
+
+    let slash = pattern_slash(gpui::blue(), 2.0, 4.0);
+    assert_eq!(decode_background(&slash).tag, 2);
+
+    let checker = checkerboard(gpui::green(), 8.0);
+    let raw_checker = decode_background(&checker);
+    assert_eq!(raw_checker.tag, 3);
+    assert!((raw_checker.gradient_angle_or_pattern_height - 8.0).abs() < 1e-6);
+}
+
+#[test]
+fn transparent_rounded_quad_has_zero_alpha_outside_corners_and_smooth_aa_ring() {
+    let mut rasterizer = SceneRasterizer::new();
+    let atlas = ShmAtlas::new();
+    let mut scene = Scene::default();
+    let bounds = scaled_bounds(4.0, 4.0, 40.0, 24.0);
+    scene.insert_primitive(Quad {
+        order: 0,
+        border_style: BorderStyle::Solid,
+        bounds,
+        content_mask: ContentMask { bounds },
+        background: gpui::red().into(),
+        border_color: Hsla::default(),
+        corner_radii: Corners::all(ScaledPixels(8.0)),
+        border_widths: Edges::default(),
+    });
+    scene.finish();
+
+    let mut fb = vec![0u32; 48 * 32];
+    rasterizer.draw_scene(
+        &scene,
+        &atlas,
+        &mut fb,
+        Size {
+            width: DevicePixels(48),
+            height: DevicePixels(32),
+        },
+        true,
+    );
+
+    assert_premultiplied_invariant(&fb);
+    // Outside padding and cut-away rounded corners must stay 100% transparent (zero black fringe).
+    assert_eq!(fb[0], 0x0000_0000);
+    assert_eq!(fb[4 * 48 + 4], 0x0000_0000);
+    assert_eq!(fb[4 * 48 + 43], 0x0000_0000);
+    assert_eq!(fb[27 * 48 + 4], 0x0000_0000);
+    assert_eq!(fb[27 * 48 + 43], 0x0000_0000);
+    // Center pixel must be opaque pure red.
+    assert_eq!(fb[16 * 48 + 24], 0xFFFF_0000);
+    // Corner arc diagonal must contain partial-alpha antialiased pixels.
+    let mut saw_partial_aa = false;
+    for y in 4..12 {
+        for x in 4..12 {
+            let (a, r, g, b) = unpack_argb(fb[y * 48 + x]);
+            if a > 0 && a < 255 {
+                saw_partial_aa = true;
+                assert_eq!(r, a);
+                assert_eq!(g, 0);
+                assert_eq!(b, 0);
+            }
+        }
+    }
+    assert!(
+        saw_partial_aa,
+        "expected antialiased arc pixels on rounded corner"
+    );
+}
+
+#[test]
+fn solid_and_dashed_borders_and_gradients_render_accurately() {
+    let mut rasterizer = SceneRasterizer::new();
+    let atlas = ShmAtlas::new();
+    let mut scene = Scene::default();
+    let bounds = scaled_bounds(2.0, 2.0, 60.0, 30.0);
+    scene.insert_primitive(Quad {
+        order: 0,
+        border_style: BorderStyle::Dashed,
+        bounds,
+        content_mask: ContentMask { bounds },
+        background: linear_gradient(
+            90.0,
+            linear_color_stop(gpui::red(), 0.0),
+            linear_color_stop(gpui::blue(), 1.0),
+        ),
+        border_color: gpui::green(),
+        corner_radii: Corners::all(ScaledPixels(6.0)),
+        border_widths: Edges::all(ScaledPixels(2.0)),
+    });
+    scene.finish();
+
+    let mut fb = vec![0u32; 64 * 34];
+    rasterizer.draw_scene(
+        &scene,
+        &atlas,
+        &mut fb,
+        Size {
+            width: DevicePixels(64),
+            height: DevicePixels(34),
+        },
+        false,
+    );
+
+    assert_premultiplied_invariant(&fb);
+    // Left interior of 90-deg red->blue gradient should be red-dominant; right interior blue-dominant.
+    let (_, r_left, _, b_left) = unpack_argb(fb[17 * 64 + 10]);
+    let (_, r_right, _, b_right) = unpack_argb(fb[17 * 64 + 54]);
+    assert!(r_left > 180 && b_left < 80);
+    assert!(b_right > 180 && r_right < 80);
+
+    // Top straight border row (`y = 3`) must alternate between CSS green (`#008000`, G ~= 128)
+    // dashes and red->blue gradient gaps (`G ~= 0`, `R + B > 100`).
+    let mut dash_pixels = 0;
+    let mut gap_pixels = 0;
+    for x in 10..54 {
+        let (_, r, g, b) = unpack_argb(fb[3 * 64 + x]);
+        if g >= 100 && r < 20 && b < 20 {
+            dash_pixels += 1;
+        } else if g < 20 && (r as u16 + b as u16) > 100 {
+            gap_pixels += 1;
+        }
+    }
+    assert!(
+        dash_pixels > 15 && gap_pixels > 8,
+        "expected alternating green dashes and gradient gaps, got dash={dash_pixels}, gap={gap_pixels}"
+    );
+}
+
+#[test]
+fn drop_shadow_span_optimization_matches_exact_formula_and_fades_monotonically() {
+    let mut rasterizer = SceneRasterizer::new();
+    let atlas = ShmAtlas::new();
+    let mut scene = Scene::default();
+    let outer = scaled_bounds(0.0, 0.0, 80.0, 48.0);
+    let shape = scaled_bounds(12.0, 12.0, 56.0, 24.0);
+    let radii = Corners::all(ScaledPixels(6.0));
+    let shadow_color = hsla(0.0, 0.0, 0.0, 0.5);
+    scene.insert_primitive(Shadow {
+        order: 0,
+        blur_radius: ScaledPixels(4.0),
+        bounds: outer,
+        corner_radii: radii,
+        content_mask: ContentMask { bounds: outer },
+        color: shadow_color,
+        shape_bounds: shape,
+        shape_corner_radii: radii,
+        inset: false.into(),
+        pad: 0,
+    });
+    scene.finish();
+
+    let mut fb = vec![0u32; 80 * 48];
+    rasterizer.draw_scene(
+        &scene,
+        &atlas,
+        &mut fb,
+        Size {
+            width: DevicePixels(80),
+            height: DevicePixels(48),
+        },
+        true,
+    );
+    assert_premultiplied_invariant(&fb);
+
+    // Verify horizontal falloff from shape center (`x = 40`) out to left margin (`x = 0`).
+    let mut prev_a = 255u8;
+    for x in (0..=40).rev() {
+        let (a, _, _, _) = unpack_argb(fb[24 * 80 + x]);
+        assert!(
+            a <= prev_a,
+            "shadow alpha not monotonic at x={x}: {a} > {prev_a}"
+        );
+        prev_a = a;
+    }
+    assert!(unpack_argb(fb[24 * 80 + 40]).0 > 100);
+    assert!(unpack_argb(fb[24 * 80]).0 < 15);
+
+    // Verify the plateau fast-path pixels match per-pixel `eval_blurred_rounded_rect` exactly.
+    let blur = prepare_blurred_rounded_rect(shape.size, radii, 4.0);
+    let rgba = hsla_to_rgba(shadow_color);
+    for y in [8, 12, 24, 36] {
+        let cy = (y as f32 + 0.5) - 24.0;
+        for x in 0..80 {
+            let cx = (x as f32 + 0.5) - 40.0;
+            let expected = pack_premul_rgba_f32(rgba, eval_blurred_rounded_rect(cx, cy, &blur));
+            assert_eq!(fb[y * 80 + x], expected, "mismatch at ({x}, {y})");
+        }
+    }
+}
+
+#[test]
+fn vector_path_fills_triangle_and_respects_content_mask() -> Result<()> {
+    let mut builder = PathBuilder::fill();
+    builder.move_to(point(px(4.0), px(4.0)));
+    builder.line_to(point(px(28.0), px(4.0)));
+    builder.line_to(point(px(28.0), px(28.0)));
+    builder.close();
+    let path = builder.build()?;
+
+    let mask = ContentMask {
+        bounds: Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(32.0), px(32.0)),
+        },
+    };
+    let mut scene = Scene::default();
+    scene.insert_primitive(PaintedPath::new(path, 1.0, mask, gpui::blue().into()));
+    scene.finish();
+
+    let mut rasterizer = SceneRasterizer::new();
+    let atlas = ShmAtlas::new();
+    let mut fb = vec![0u32; 32 * 32];
+    rasterizer.draw_scene(
+        &scene,
+        &atlas,
+        &mut fb,
+        Size {
+            width: DevicePixels(32),
+            height: DevicePixels(32),
+        },
+        true,
+    );
+
+    assert_premultiplied_invariant(&fb);
+    // Upper-right interior of triangle `(22, 8)` must be opaque blue.
+    assert_eq!(fb[8 * 32 + 22], 0xFF00_00FF);
+    // Lower-left exterior `(8, 22)` must remain transparent.
+    assert_eq!(fb[22 * 32 + 8], 0x0000_0000);
+    Ok(())
+}
+
+#[test]
+fn straight_and_wavy_underlines_render_inside_bounds() {
+    let mut scene = Scene::default();
+    let b1 = scaled_bounds(2.0, 2.0, 28.0, 2.0);
+    scene.insert_primitive(Underline {
+        order: 0,
+        pad: 0,
+        bounds: b1,
+        content_mask: ContentMask { bounds: b1 },
+        color: gpui::red(),
+        thickness: ScaledPixels(2.0),
+        wavy: false.into(),
+    });
+    let b2 = scaled_bounds(2.0, 10.0, 28.0, 6.0);
+    scene.insert_primitive(Underline {
+        order: 1,
+        pad: 0,
+        bounds: b2,
+        content_mask: ContentMask { bounds: b2 },
+        color: gpui::green(),
+        thickness: ScaledPixels(2.0),
+        wavy: true.into(),
+    });
+    scene.finish();
+
+    let mut rasterizer = SceneRasterizer::new();
+    let atlas = ShmAtlas::new();
+    let mut fb = vec![0u32; 32 * 20];
+    rasterizer.draw_scene(
+        &scene,
+        &atlas,
+        &mut fb,
+        Size {
+            width: DevicePixels(32),
+            height: DevicePixels(20),
+        },
+        true,
+    );
+
+    assert_premultiplied_invariant(&fb);
+    assert_eq!(fb[2 * 32 + 10], 0xFFFF_0000);
+    let fb_ref = &fb;
+    let wavy_lit = (10..16)
+        .flat_map(|y| (2..30).map(move |x| fb_ref[y * 32 + x]))
+        .filter(|&p| p >> 24 > 0)
+        .count();
+    assert!(wavy_lit > 20);
+}
+
+#[test]
+fn monochrome_and_subpixel_sprites_render_aligned_rotated_and_subpixel_blended() -> Result<()> {
+    let atlas = ShmAtlas::new();
+    let mono_key = AtlasKey::Glyph(RenderGlyphParams {
+        font_id: FontId(0),
+        glyph_id: GlyphId(1),
+        font_size: Pixels::from(12.0),
+        subpixel_variant: Point { x: 0, y: 0 },
+        scale_factor: 1.0,
+        is_emoji: false,
+        subpixel_rendering: false,
+        dilation: 0,
+    });
+    // 4x2 horizontal bar of opaque coverage.
+    let mono_tile: AtlasTile = atlas
+        .get_or_insert_with(mono_key, &mut || {
+            Ok(Some((
+                Size {
+                    width: DevicePixels(4),
+                    height: DevicePixels(2),
+                },
+                Cow::Owned(vec![255u8; 8]),
+            )))
+        })?
+        .expect("mono tile");
+
+    let sub_key = AtlasKey::Glyph(RenderGlyphParams {
+        font_id: FontId(0),
+        glyph_id: GlyphId(2),
+        font_size: Pixels::from(12.0),
+        subpixel_variant: Point { x: 0, y: 0 },
+        scale_factor: 1.0,
+        is_emoji: false,
+        subpixel_rendering: true,
+        dilation: 0,
+    });
+    // 2x2 subpixel mask in BGRA layout (`B=64, G=128, R=255, A=255`).
+    let sub_tile: AtlasTile = atlas
+        .get_or_insert_with(sub_key, &mut || {
+            Ok(Some((
+                Size {
+                    width: DevicePixels(2),
+                    height: DevicePixels(2),
+                },
+                Cow::Owned([64u8, 128, 255, 255].repeat(4)),
+            )))
+        })?
+        .expect("subpixel tile");
+
+    let full_mask = ContentMask {
+        bounds: scaled_bounds(0.0, 0.0, 32.0, 32.0),
+    };
+    let mut scene = Scene::default();
+    // Background card on left half (`x in 0..16`), transparent on right half (`x in 16..32`).
+    scene.insert_primitive(Quad {
+        order: 0,
+        border_style: BorderStyle::Solid,
+        bounds: scaled_bounds(0.0, 0.0, 16.0, 32.0),
+        content_mask: full_mask,
+        background: gpui::white().into(),
+        border_color: Hsla::default(),
+        corner_radii: Corners::default(),
+        border_widths: Edges::default(),
+    });
+    // 1:1 aligned monochrome glyph at `(2, 2)`.
+    scene.insert_primitive(MonochromeSprite {
+        order: 1,
+        animation: SpriteAnimationId::NONE,
+        tile: mono_tile,
+        bounds: scaled_bounds(2.0, 2.0, 4.0, 2.0),
+        content_mask: full_mask,
+        color: gpui::black(),
+        transformation: TransformationMatrix::unit(),
+    });
+    // 90-degree rotated monochrome sprite around origin translated to `(24, 8)`:
+    // local `[0..4, 0..2]` rotated +90 deg becomes `x in [-2..0] + 24 = [22..24]`, `y in [0..4] + 8 = [8..12]`.
+    let rot = TransformationMatrix::unit()
+        .translate(Point::new(ScaledPixels(24.0), ScaledPixels(8.0)))
+        .rotate(Radians(std::f32::consts::FRAC_PI_2));
+    scene.insert_primitive(MonochromeSprite {
+        order: 2,
+        animation: SpriteAnimationId::NONE,
+        tile: mono_tile,
+        bounds: scaled_bounds(0.0, 0.0, 4.0, 2.0),
+        content_mask: full_mask,
+        color: gpui::red(),
+        transformation: rot,
+    });
+    // Subpixel glyph over opaque white card `(2, 10)` and over transparent background `(20, 20)`.
+    scene.insert_primitive(SubpixelSprite {
+        order: 3,
+        pad: 0,
+        tile: sub_tile,
+        bounds: scaled_bounds(2.0, 10.0, 2.0, 2.0),
+        content_mask: full_mask,
+        color: gpui::black(),
+        transformation: TransformationMatrix::unit(),
+    });
+    scene.insert_primitive(SubpixelSprite {
+        order: 4,
+        pad: 0,
+        tile: sub_tile,
+        bounds: scaled_bounds(20.0, 20.0, 2.0, 2.0),
+        content_mask: full_mask,
+        color: gpui::white(),
+        transformation: TransformationMatrix::unit(),
+    });
+    scene.finish();
+
+    let mut rasterizer = SceneRasterizer::new();
+    let mut fb = vec![0u32; 32 * 32];
+    rasterizer.draw_scene(
+        &scene,
+        &atlas,
+        &mut fb,
+        Size {
+            width: DevicePixels(32),
+            height: DevicePixels(32),
+        },
+        true,
+    );
+
+    assert_premultiplied_invariant(&fb);
+    // 1:1 black mono glyph over white card -> pure black.
+    assert_eq!(fb[2 * 32 + 3], 0xFF00_0000);
+    // Rotated 4x2 -> 2x4 vertical red bar at `x=22..24, y=8..12`.
+    assert_eq!(fb[10 * 32 + 23], 0xFFFF_0000);
+    assert_eq!(fb[9 * 32 + 26], 0x0000_0000);
+    // Subpixel black glyph over white (`R_mask=255, G_mask=128, B_mask=64`) attenuates R most, B least.
+    let (a_sub, r_sub, g_sub, b_sub) = unpack_argb(fb[10 * 32 + 2]);
+    assert_eq!(a_sub, 255);
+    assert!(r_sub < g_sub && g_sub < b_sub);
+    // Subpixel white glyph over transparent background collapses to neutral gray premultiplied alpha.
+    let (a_tr, r_tr, g_tr, b_tr) = unpack_argb(fb[20 * 32 + 20]);
+    assert!(a_tr > 80);
+    assert_eq!(r_tr, g_tr);
+    assert_eq!(g_tr, b_tr);
+    Ok(())
+}
+
+#[test]
+fn polychrome_sprite_supports_subtile_cover_crop_rounded_clip_grayscale_and_downsampling()
+-> Result<()> {
+    let atlas = ShmAtlas::new();
+    // Build an 8x8 BGRA image where the left 4 columns are pure blue and right 4 columns are pure red.
+    let mut bgra = Vec::with_capacity(8 * 8 * 4);
+    for _y in 0..8 {
+        for x in 0..8 {
+            if x < 4 {
+                bgra.extend_from_slice(&[255, 0, 0, 255]); // Blue in BGRA
+            } else {
+                bgra.extend_from_slice(&[0, 0, 255, 255]); // Red in BGRA
+            }
+        }
+    }
+    let full_tile = atlas
+        .get_or_insert_with(
+            AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(99),
+                frame_index: 0,
+            }),
+            &mut || {
+                Ok(Some((
+                    Size {
+                        width: DevicePixels(8),
+                        height: DevicePixels(8),
+                    },
+                    Cow::Owned(bgra.clone()),
+                )))
+            },
+        )?
+        .expect("image tile");
+
+    // Sub-tile cropped to the right red half (`origin.x = 4, width = 4`), simulating `ObjectFit::Cover`.
+    let right_sub_tile = AtlasTile {
+        bounds: Bounds {
+            origin: Point {
+                x: DevicePixels(4),
+                y: DevicePixels(0),
+            },
+            size: Size {
+                width: DevicePixels(4),
+                height: DevicePixels(8),
+            },
+        },
+        ..full_tile
+    };
+
+    let mask = ContentMask {
+        bounds: scaled_bounds(0.0, 0.0, 32.0, 32.0),
+    };
+    let mut scene = Scene::default();
+    // 1. Sub-tile upscale with rounded corners at `(0, 0, 12, 12)`.
+    scene.insert_primitive(PolychromeSprite {
+        order: 0,
+        pad: 0,
+        tile: right_sub_tile,
+        grayscale: false.into(),
+        opacity: 1.0,
+        bounds: scaled_bounds(0.0, 0.0, 12.0, 12.0),
+        content_mask: mask,
+        corner_radii: Corners::all(ScaledPixels(4.0)),
+    });
+    // 2. 4x downsampled grayscale thumbnail of full tile (half blue + half red) at `(16, 0, 2, 2)`.
+    scene.insert_primitive(PolychromeSprite {
+        order: 1,
+        pad: 0,
+        tile: full_tile,
+        grayscale: true.into(),
+        opacity: 1.0,
+        bounds: scaled_bounds(16.0, 0.0, 2.0, 2.0),
+        content_mask: mask,
+        corner_radii: Corners::default(),
+    });
+    scene.finish();
+
+    let mut rasterizer = SceneRasterizer::new();
+    let mut fb = vec![0u32; 32 * 32];
+    rasterizer.draw_scene(
+        &scene,
+        &atlas,
+        &mut fb,
+        Size {
+            width: DevicePixels(32),
+            height: DevicePixels(32),
+        },
+        true,
+    );
+
+    assert_premultiplied_invariant(&fb);
+    // Rounded corner at `(0, 0)` clipped to transparent; center `(6, 6)` is pure red from right sub-tile.
+    assert_eq!(fb[0], 0x0000_0000);
+    assert_eq!(fb[6 * 32 + 6], 0xFFFF_0000);
+    // Grayscale thumbnail has equal R, G, B channels.
+    let (ga, gr, gg, gb) = unpack_argb(fb[16]);
+    assert_eq!(ga, 255);
+    assert_eq!(gr, gg);
+    assert_eq!(gg, gb);
+    assert!(gr > 10);
+    Ok(())
+}
+
+#[test]
+fn property_premultiplied_alpha_and_clip_mask_invariants_hold_for_arbitrary_scenes() -> Result<()> {
+    struct XorShift64(u64);
+    impl XorShift64 {
+        fn next_u32(&mut self) -> u32 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            (x >> 32) as u32
+        }
+        fn next_f32(&mut self) -> f32 {
+            (self.next_u32() as f32) / (u32::MAX as f32)
+        }
+        fn range_f32(&mut self, lo: f32, hi: f32) -> f32 {
+            lo + (hi - lo) * self.next_f32()
+        }
+        fn next_color(&mut self) -> Hsla {
+            hsla(
+                self.next_f32(),
+                self.next_f32(),
+                self.next_f32(),
+                self.next_f32(),
+            )
+        }
+        fn next_bounds(&mut self, w: i32, h: i32) -> Bounds<ScaledPixels> {
+            scaled_bounds(
+                self.range_f32(-8.0, w as f32 + 4.0),
+                self.range_f32(-8.0, h as f32 + 4.0),
+                self.range_f32(1.0, w as f32),
+                self.range_f32(1.0, h as f32),
+            )
+        }
+    }
+
+    let mut rng = XorShift64(0xC0FF_EE42_9977_1357);
+    let mut rasterizer = SceneRasterizer::new();
+    let atlas = ShmAtlas::new();
+
+    let glyph_tile = atlas
+        .get_or_insert_with(
+            AtlasKey::Glyph(RenderGlyphParams {
+                font_id: FontId(0),
+                glyph_id: GlyphId(77),
+                font_size: Pixels::from(14.0),
+                subpixel_variant: Point { x: 0, y: 0 },
+                scale_factor: 1.0,
+                is_emoji: false,
+                subpixel_rendering: true,
+                dilation: 0,
+            }),
+            &mut || {
+                Ok(Some((
+                    Size {
+                        width: DevicePixels(6),
+                        height: DevicePixels(8),
+                    },
+                    Cow::Owned(
+                        (0..6 * 8 * 4)
+                            .map(|i| ((i * 37) & 0xFF) as u8)
+                            .collect::<Vec<u8>>(),
+                    ),
+                )))
+            },
+        )?
+        .expect("glyph tile");
+
+    let img_tile = atlas
+        .get_or_insert_with(
+            AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(88),
+                frame_index: 0,
+            }),
+            &mut || {
+                Ok(Some((
+                    Size {
+                        width: DevicePixels(10),
+                        height: DevicePixels(10),
+                    },
+                    Cow::Owned(
+                        (0..10 * 10 * 4)
+                            .map(|i| ((i * 73 + 19) & 0xFF) as u8)
+                            .collect::<Vec<u8>>(),
+                    ),
+                )))
+            },
+        )?
+        .expect("image tile");
+
+    let mut fb = Vec::new();
+    for case_idx in 0..160 {
+        let w = 24 + (rng.next_u32() % 48) as i32;
+        let h = 24 + (rng.next_u32() % 48) as i32;
+        let transparent = (case_idx % 2) == 0;
+        rasterizer.set_subpixel_layout((case_idx % 3) == 0);
+
+        // Integer-aligned content mask strictly inside the viewport so exterior pixels must stay untouched.
+        let mx0 = (2 + (rng.next_u32() % 6)) as i32;
+        let my0 = (2 + (rng.next_u32() % 6)) as i32;
+        let mx1 = w - (2 + (rng.next_u32() % 6)) as i32;
+        let my1 = h - (2 + (rng.next_u32() % 6)) as i32;
+        let mask = ContentMask {
+            bounds: scaled_bounds(
+                mx0 as f32,
+                my0 as f32,
+                (mx1 - mx0) as f32,
+                (my1 - my0) as f32,
+            ),
+        };
+
+        let mut scene = Scene::default();
+        let shape_b = rng.next_bounds(w, h);
+        scene.insert_primitive(Shadow {
+            order: 0,
+            blur_radius: ScaledPixels(rng.range_f32(0.0, 10.0)),
+            bounds: rng.next_bounds(w, h),
+            corner_radii: Corners::all(ScaledPixels(rng.range_f32(0.0, 8.0))),
+            content_mask: mask,
+            color: rng.next_color(),
+            shape_bounds: shape_b,
+            shape_corner_radii: Corners::all(ScaledPixels(rng.range_f32(0.0, 8.0))),
+            inset: ((rng.next_u32() & 1) != 0).into(),
+            pad: 0,
+        });
+
+        for _ in 0..4 {
+            let bg = match rng.next_u32() % 4 {
+                0 => rng.next_color().into(),
+                1 => {
+                    let c0 = rng.next_color();
+                    let p0 = rng.range_f32(0.0, 0.5);
+                    let c1 = rng.next_color();
+                    let p1 = rng.range_f32(0.5, 1.0);
+                    let g = linear_gradient(
+                        rng.range_f32(0.0, 360.0),
+                        linear_color_stop(c0, p0),
+                        linear_color_stop(c1, p1),
+                    );
+                    if (rng.next_u32() & 1) == 0 {
+                        g
+                    } else {
+                        g.color_space(ColorSpace::Oklab)
+                    }
+                }
+                2 => {
+                    let col = rng.next_color();
+                    let pw = rng.range_f32(1.0, 4.0);
+                    let pi = rng.range_f32(1.0, 4.0);
+                    pattern_slash(col, pw, pi)
+                }
+                _ => {
+                    let col = rng.next_color();
+                    checkerboard(col, rng.range_f32(2.0, 8.0))
+                }
+            };
+            scene.insert_primitive(Quad {
+                order: 0,
+                border_style: if (rng.next_u32() & 1) == 0 {
+                    BorderStyle::Solid
+                } else {
+                    BorderStyle::Dashed
+                },
+                bounds: rng.next_bounds(w, h),
+                content_mask: mask,
+                background: bg,
+                border_color: rng.next_color(),
+                corner_radii: Corners {
+                    top_left: ScaledPixels(rng.range_f32(0.0, 10.0)),
+                    top_right: ScaledPixels(rng.range_f32(0.0, 10.0)),
+                    bottom_right: ScaledPixels(rng.range_f32(0.0, 10.0)),
+                    bottom_left: ScaledPixels(rng.range_f32(0.0, 10.0)),
+                },
+                border_widths: Edges {
+                    top: ScaledPixels(rng.range_f32(0.0, 4.0)),
+                    right: ScaledPixels(rng.range_f32(0.0, 4.0)),
+                    bottom: ScaledPixels(rng.range_f32(0.0, 4.0)),
+                    left: ScaledPixels(rng.range_f32(0.0, 4.0)),
+                },
+            });
+        }
+
+        scene.insert_primitive(Underline {
+            order: 0,
+            pad: 0,
+            bounds: rng.next_bounds(w, h),
+            content_mask: mask,
+            color: rng.next_color(),
+            thickness: ScaledPixels(rng.range_f32(1.0, 3.0)),
+            wavy: ((rng.next_u32() & 1) != 0).into(),
+        });
+
+        scene.insert_primitive(SubpixelSprite {
+            order: 0,
+            pad: 0,
+            tile: glyph_tile,
+            bounds: rng.next_bounds(w, h),
+            content_mask: mask,
+            color: rng.next_color(),
+            transformation: TransformationMatrix::unit().rotate(Radians(rng.range_f32(-1.0, 1.0))),
+        });
+
+        scene.insert_primitive(PolychromeSprite {
+            order: 0,
+            pad: 0,
+            tile: img_tile,
+            grayscale: ((rng.next_u32() & 1) != 0).into(),
+            opacity: rng.next_f32(),
+            bounds: rng.next_bounds(w, h),
+            content_mask: mask,
+            corner_radii: Corners::all(ScaledPixels(rng.range_f32(0.0, 6.0))),
+        });
+        scene.finish();
+
+        fb.resize((w * h) as usize, 0);
+        rasterizer.draw_scene(
+            &scene,
+            &atlas,
+            &mut fb,
+            Size {
+                width: DevicePixels(w),
+                height: DevicePixels(h),
+            },
+            transparent,
+        );
+
+        // Invariant 1: Every pixel satisfies premultiplied ARGB (`R, G, B <= A`, and `A == 255` when opaque).
+        assert_premultiplied_invariant(&fb);
+        let clear_expected = if transparent {
+            0x0000_0000
+        } else {
+            0xFF00_0000
+        };
+        if !transparent {
+            assert!(fb.iter().all(|&p| (p >> 24) == 0xFF));
+        }
+
+        // Invariant 2: No primitive ever leaks outside `content_mask`.
+        for y in 0..h {
+            for x in 0..w {
+                if x < mx0 || x >= mx1 || y < my0 || y >= my1 {
+                    let actual = fb[(y * w + x) as usize];
+                    assert_eq!(
+                        actual, clear_expected,
+                        "case {case_idx}: pixel ({x}, {y}) leaked outside content_mask [{mx0}..{mx1}, {my0}..{my1}]: {actual:#010x}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}

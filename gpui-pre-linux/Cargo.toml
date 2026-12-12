@@ -245,6 +245,7 @@ features = [
     "xinput",
     "cursor",
     "resource_manager",
+    "shm",
     "sync",
     "dri3",
 ]
@@ -263,6 +264,20 @@ package = "zed-xim"
 version = "0.8"
 optional = true
 default-features = false
+
+[target.'cfg(not(any(target_os = "linux", target_os = "freebsd")))'.dev-dependencies.anyhow]
+version = "1.0.86"
+
+[target.'cfg(not(any(target_os = "linux", target_os = "freebsd")))'.dev-dependencies.gpui]
+version = "=0.3.16"
+default-features = false
+package = "gpui-pre"
+
+[target.'cfg(not(any(target_os = "linux", target_os = "freebsd")))'.dev-dependencies.log]
+version = "0.4"
+
+[target.'cfg(not(any(target_os = "linux", target_os = "freebsd")))'.dev-dependencies.parking_lot]
+version = "0.12.1"
 
 [lints.cargo]
 unused_dependencies = "allow"

@@ -7,20 +7,24 @@ and propagate through `gpui-pre` / `gpui-kit`.
 
 ## Patches Included
 
-1. **`gpui-pre-wgpu`**: Expand 1-bpp `swash::scale::image::Content::Mask` monochrome fallback
-   glyphs to 4-bpp straight-alpha BGRA when `params.is_emoji == true`, preventing repeated
-   `wgpu` `Queue::write_texture` buffer-overrun validation errors (`396` vs `99` bytes).
-   Also log intentional `DeviceLostReason::Destroyed` callbacks at `debug` instead of `error`.
-   - Upstream issue: https://github.com/zed-industries/gpui/issues/388
+1. **`gpui-pre-linux` (Native 2D Shared-Memory Software Renderer Default)**:
+   - Implements a zero-GPU, pure 2D shared-memory software renderer (`WaylandShmRenderer` via
+     `wl_shm` `Argb8888`/`Xrgb8888` memfd pools and `X11ShmRenderer` via MIT-SHM 1.2 `AttachFd`
+     with automatic stripe-chunked `PutImage` fallback) backed by a CPU sprite atlas (`ShmAtlas`)
+     and full `SceneRasterizer` covering rounded/bordered/gradient quads, analytic Gaussian shadows,
+     Slug vector paths, straight/wavy underlines, monochrome/subpixel glyphs, and polychrome images;
+   - Defaults Linux rendering to `shm` so opening UI windows never loads `libvulkan`, Mesa/LLVM,
+     DRM nodes, or `/dev/nvidiactl` (eliminating 2.6s+ suspended/VFIO dGPU wakeup stalls on hybrid
+     laptops while retaining `GPUI_LINUX_RENDERER=wgpu` opt-in for hardware Vulkan/GL rendering).
 
-2. **`gpui-pre-linux`**: Release the shared `WgpuContext` after all Wayland or X11 windows
-   remain closed for `GPUI_IDLE_GPU_RELEASE_MS` (default `2000` ms; set `off`/`none`/`never`
-   to disable), and preserve `compositor_gpu` across window reopen cycles so recreated GPU
-   contexts still target the compositor adapter.
-   - Upstream issue: https://github.com/zed-industries/gpui/issues/375
+2. **`gpui-pre-wgpu`**:
+   - Probes `Backends::VULKAN` before lazy `Backends::GL` fallback (`GPUI_WGPU_BACKENDS=vulkan|gl|all`)
+     when the `wgpu` renderer is explicitly selected;
+   - Expands 1-bpp `swash::scale::image::Content::Mask` monochrome fallback glyphs to 4-bpp
+     straight-alpha BGRA when `params.is_emoji == true`, preventing `wgpu` `Queue::write_texture`
+     buffer-overrun validation errors (`396` vs `99` bytes) (https://github.com/zed-industries/gpui/issues/388);
+   - Logs intentional `DeviceLostReason::Destroyed` callbacks at `debug` instead of `error`.
 
-## Exit Plan
-
-Once upstream GPUI merges both fixes and `gpui-kit` / `gpui-pre` releases include them,
-remove the two `[patch.crates-io]` lines in ClipboardX's root `Cargo.toml` and archive this
-repository.
+3. **`gpui-pre-linux` (Opt-in Idle `WgpuContext` Teardown)**:
+   - Supports optional `GPUI_IDLE_GPU_RELEASE_MS=<ms>` idle `WgpuContext` release when running in
+     `GPUI_LINUX_RENDERER=wgpu` mode (https://github.com/zed-industries/gpui/issues/375).

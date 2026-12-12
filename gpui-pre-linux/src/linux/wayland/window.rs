@@ -32,7 +32,11 @@ use wayland_protocols::{
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 
-use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
+use crate::linux::wayland::{
+    display::WaylandDisplay,
+    serial::SerialKind,
+    shm_surface::{WaylandRenderer, WaylandShmRenderer},
+};
 use crate::linux::{Globals, Output, PendingActivation, WaylandClientStatePtr, get_window};
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
@@ -115,9 +119,9 @@ pub struct WaylandWindowState {
     outputs: FxHashMap<ObjectId, Output>,
     display: Option<(ObjectId, Output)>,
     globals: Globals,
-    /// Taken when the window is dropped. Its GPU objects use the Wayland connection, so they
+    /// Taken when the window is dropped. Its display objects use the Wayland connection, so they
     /// mustn't outlive the window, which a display mode switch relies on.
-    renderer: Option<WgpuRenderer>,
+    renderer: Option<WaylandRenderer>,
     bounds: Bounds<Pixels>,
     scale: f32,
     input_handler: Option<PlatformInputHandler>,
@@ -567,7 +571,11 @@ impl WaylandWindowState {
         options: WindowParams,
         parent: Option<WaylandWindowStatePtr>,
     ) -> anyhow::Result<Self> {
-        let renderer = {
+        let initial_size = Size {
+            width: DevicePixels(f32::from(options.bounds.size.width) as i32),
+            height: DevicePixels(f32::from(options.bounds.size.height) as i32),
+        };
+        let renderer = if crate::linux::use_wgpu_renderer() {
             let raw_window = RawWindow {
                 window: surface.id().as_ptr().cast::<c_void>(),
                 display: surface
@@ -578,15 +586,26 @@ impl WaylandWindowState {
                     .cast::<c_void>(),
             };
             let config = WgpuSurfaceConfig {
-                size: Size {
-                    width: DevicePixels(f32::from(options.bounds.size.width) as i32),
-                    height: DevicePixels(f32::from(options.bounds.size.height) as i32),
-                },
+                size: initial_size,
                 transparent: true,
                 // Prefer Mailbox to avoid blocking. Falls back to FIFO if Mailbox is unsupported.
                 preferred_present_mode: Some(wgpu::PresentMode::Mailbox),
             };
-            WgpuRenderer::new(gpu_context, &raw_window, config, compositor_gpu)?
+            WaylandRenderer::Wgpu(WgpuRenderer::new(
+                gpu_context,
+                &raw_window,
+                config,
+                compositor_gpu,
+            )?)
+        } else {
+            let _ = (gpu_context, compositor_gpu);
+            WaylandRenderer::Shm(WaylandShmRenderer::new(
+                surface.clone(),
+                globals.shm.clone(),
+                globals.qh.clone(),
+                initial_size,
+                true,
+            ))
         };
 
         if let WaylandSurfaceState::Xdg(ref xdg_state) = surface_state {
@@ -1955,13 +1974,10 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn is_subpixel_rendering_supported(&self) -> bool {
-        let client = self.borrow().client.get_client();
-        let state = client.borrow();
-        state
-            .gpu_context
-            .borrow()
+        self.borrow()
+            .renderer
             .as_ref()
-            .is_some_and(|ctx| ctx.supports_dual_source_blending())
+            .is_some_and(WaylandRenderer::supports_subpixel_rendering)
     }
 
     fn minimize(&self) {
@@ -2105,7 +2121,6 @@ impl PlatformWindow for WaylandWindow {
             .as_ref()
             .expect("the renderer is only taken when the window is dropped")
             .sprite_atlas()
-            .clone()
     }
 
     fn show_window_menu(&self, position: Point<Pixels>) {

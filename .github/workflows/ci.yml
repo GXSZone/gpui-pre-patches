@@ -23,5 +23,5 @@ jobs:
         run: cargo check -p gpui-pre-wgpu
       - name: Check gpui-pre-linux (wayland + x11)
         run: cargo check -p gpui-pre-linux --features "wayland,x11"
-      - name: Test gpui-pre-linux idle GPU release policy
-        run: cargo test -p gpui-pre-linux --features "wayland,x11,test-support" --lib idle_gpu_release_tests
+      - name: Test gpui-pre-linux unit and rasterizer suite
+        run: cargo test -p gpui-pre-linux --features "wayland,x11,test-support" --lib

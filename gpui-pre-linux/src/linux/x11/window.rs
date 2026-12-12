@@ -32,7 +32,10 @@ use std::{
     cell::RefCell, ffi::c_void, fmt::Display, num::NonZeroU32, ptr::NonNull, rc::Rc, sync::Arc,
 };
 
-use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES};
+use super::{
+    X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES,
+    shm_surface::{X11Renderer, X11ShmRenderer},
+};
 
 x11rb::atom_manager! {
     pub XcbAtoms: AtomsCookie {
@@ -268,9 +271,9 @@ pub struct X11WindowState {
     pub(crate) last_sync_counter: Option<sync::Int64>,
     bounds: Bounds<Pixels>,
     scale_factor: f32,
-    /// Taken when the window is dropped. Its GPU objects use the X connection, so they mustn't
+    /// Taken when the window is dropped. Its display objects use the X connection, so they mustn't
     /// outlive the window, which a display mode switch relies on.
-    renderer: Option<WgpuRenderer>,
+    renderer: Option<X11Renderer>,
     display: Rc<dyn PlatformDisplay>,
     input_handler: Option<PlatformInputHandler>,
     appearance: WindowAppearance,
@@ -760,7 +763,8 @@ impl X11WindowState {
 
             xcb_flush(xcb);
 
-            let mut renderer = {
+            let render_size = query_render_extent(xcb, x_window)?;
+            let renderer = if crate::linux::use_wgpu_renderer() {
                 let raw_window = RawWindow {
                     connection: as_raw_xcb_connection::AsRawXcbConnection::as_raw_xcb_connection(
                         xcb,
@@ -772,7 +776,7 @@ impl X11WindowState {
                 let config = WgpuSurfaceConfig {
                     // Note: this has to be done after the GPU init, or otherwise
                     // the sizes are immediately invalidated.
-                    size: query_render_extent(xcb, x_window)?,
+                    size: render_size,
                     // We set it to transparent by default, even if we have client-side
                     // decorations, since those seem to work on X11 even without `true` here.
                     // If the window appearance changes, then the renderer will get updated
@@ -780,10 +784,21 @@ impl X11WindowState {
                     transparent: false,
                     preferred_present_mode: None,
                 };
-                WgpuRenderer::new(gpu_context, &raw_window, config, compositor_gpu)?
+                let mut wgpu_renderer =
+                    WgpuRenderer::new(gpu_context, &raw_window, config, compositor_gpu)?;
+                wgpu_renderer.set_subpixel_layout(is_bgr);
+                X11Renderer::Wgpu(wgpu_renderer)
+            } else {
+                let _ = (gpu_context, compositor_gpu);
+                X11Renderer::Shm(X11ShmRenderer::new(
+                    Rc::clone(xcb),
+                    x_window,
+                    visual.depth,
+                    render_size,
+                    false,
+                    is_bgr,
+                )?)
             };
-
-            renderer.set_subpixel_layout(is_bgr);
 
             // Set max window size hints based on the GPU's maximum texture dimension.
             // This prevents the window from being resized larger than what the GPU can render.
@@ -1666,18 +1681,9 @@ impl PlatformWindow for X11Window {
         self.0
             .state
             .borrow()
-            .client
-            .0
-            .upgrade()
-            .map(|ref_cell| {
-                let state = ref_cell.borrow();
-                state
-                    .gpu_context
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|ctx| ctx.supports_dual_source_blending())
-            })
-            .unwrap_or_default()
+            .renderer
+            .as_ref()
+            .is_some_and(X11Renderer::supports_subpixel_rendering)
     }
 
     fn minimize(&self) {
@@ -1820,7 +1826,6 @@ impl PlatformWindow for X11Window {
             .as_ref()
             .expect("the renderer is only taken when the window is dropped")
             .sprite_atlas()
-            .clone()
     }
 
     fn show_window_menu(&self, position: Point<Pixels>) {

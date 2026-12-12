@@ -2,6 +2,7 @@ mod client;
 mod clipboard;
 mod display;
 mod event;
+pub(crate) mod shm_surface;
 mod window;
 mod xim_handler;
 

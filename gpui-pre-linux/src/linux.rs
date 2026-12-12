@@ -5,6 +5,14 @@ mod keyboard;
 mod platform;
 #[cfg(any(feature = "wayland", feature = "x11"))]
 mod power;
+#[cfg(any(feature = "wayland", feature = "x11"))]
+mod rasterizer;
+#[cfg(any(feature = "wayland", feature = "x11"))]
+mod renderer;
+#[cfg(any(feature = "wayland", feature = "x11"))]
+mod shm_atlas;
+#[cfg(any(feature = "wayland", feature = "x11"))]
+mod shm_backing;
 mod system_notifications;
 #[cfg(any(feature = "wayland", feature = "x11"))]
 mod text_system;
@@ -21,6 +29,8 @@ pub(crate) use display_connection::{Backend, DisplayConnection, select_backend};
 pub(crate) use headless::*;
 pub(crate) use keyboard::*;
 pub(crate) use platform::*;
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(crate) use renderer::use_wgpu_renderer;
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(crate) use text_system::*;
 #[cfg(feature = "wayland")]
@@ -72,7 +82,10 @@ pub(crate) fn parse_idle_gpu_release_delay(raw: Option<&str>) -> Option<std::tim
         {
             None
         }
-        Some(val) => val.parse::<u64>().ok().map(std::time::Duration::from_millis),
+        Some(val) => val
+            .parse::<u64>()
+            .ok()
+            .map(std::time::Duration::from_millis),
     }
 }
 
