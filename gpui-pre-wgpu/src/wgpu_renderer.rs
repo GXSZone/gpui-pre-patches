@@ -287,6 +287,81 @@ impl WgpuRenderer {
         }
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    fn create_surface_and_context<W>(
+        window: &W,
+        raw_window_handle: raw_window_handle::RawWindowHandle,
+        config: &WgpuSurfaceConfig,
+        compositor_gpu: Option<CompositorGpuHint>,
+        reject_software: bool,
+    ) -> anyhow::Result<(WgpuContext, wgpu::Surface<'static>)>
+    where
+        W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
+    {
+        let stages = WgpuContext::backend_stages();
+        let mut last_err: Option<anyhow::Error> = None;
+
+        for (stage_idx, backends) in stages.iter().copied().enumerate() {
+            let instance_started = std::time::Instant::now();
+            let instance =
+                WgpuContext::instance_with_backends(backends, Some(Box::new(window.clone())));
+            let instance_ms = instance_started.elapsed().as_millis();
+
+            let surface_started = std::time::Instant::now();
+            let target = wgpu::SurfaceTargetUnsafe::RawHandle {
+                // Fall back to the display handle already provided via InstanceDescriptor::display.
+                raw_display_handle: None,
+                raw_window_handle,
+            };
+            // Safety: The caller guarantees that the window handle remains valid for the
+            // lifetime of the returned surface.
+            let surface = match unsafe { instance.create_surface_unsafe(target) } {
+                Ok(surface) => surface,
+                Err(err) => {
+                    let wrapped = anyhow::anyhow!(
+                        "Failed to create surface for backends {backends:?}: {err}"
+                    );
+                    if stage_idx + 1 < stages.len() {
+                        log::warn!("{wrapped}; trying next GPU backend stage");
+                    }
+                    last_err = Some(wrapped);
+                    continue;
+                }
+            };
+            let surface_ms = surface_started.elapsed().as_millis();
+
+            let ctx_res = if reject_software {
+                WgpuContext::new_rejecting_software(instance, &surface, config, compositor_gpu)
+            } else {
+                WgpuContext::new(instance, &surface, config, compositor_gpu)
+            };
+
+            match ctx_res {
+                Ok(context) => {
+                    log::info!(
+                        "WgpuContext stage {:?} ready (instance={}ms, surface={}ms)",
+                        backends,
+                        instance_ms,
+                        surface_ms
+                    );
+                    return Ok((context, surface));
+                }
+                Err(err) => {
+                    if stage_idx + 1 < stages.len() {
+                        log::warn!(
+                            "GPU backend stage {:?} failed ({:#}); trying fallback stage",
+                            backends,
+                            err
+                        );
+                    }
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("No GPU backend stages configured")))
+    }
+
     /// Creates a new WgpuRenderer from raw window handles.
     ///
     /// The `gpu_context` is a shared reference that coordinates GPU context across
@@ -306,52 +381,49 @@ impl WgpuRenderer {
     where
         W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
     {
+        let total_started = std::time::Instant::now();
         let window_handle = window
             .window_handle()
             .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?;
-
-        let target = wgpu::SurfaceTargetUnsafe::RawHandle {
-            // Fall back to the display handle already provided via InstanceDescriptor::display.
-            raw_display_handle: None,
-            raw_window_handle: window_handle.as_raw(),
-        };
-
-        // Use the existing context's instance if available, otherwise create a new one.
-        // The surface must be created with the same instance that will be used for
-        // adapter selection, otherwise wgpu will panic.
-        let instance = gpu_context
-            .borrow()
-            .as_ref()
-            .map(|ctx| ctx.instance.clone())
-            .unwrap_or_else(|| WgpuContext::instance(Some(Box::new(window.clone()))));
-
-        // Safety: The caller guarantees that the window handle is valid for the
-        // lifetime of this renderer. In practice, the RawWindow struct is created
-        // from the native window handles and the surface is dropped before the window.
-        let surface = unsafe {
-            instance
-                .create_surface_unsafe(target)
-                .map_err(|e| anyhow::anyhow!("Failed to create surface: {e}"))?
-        };
+        let raw_window_handle = window_handle.as_raw();
 
         let mut ctx_ref = gpu_context.borrow_mut();
-        let surface_configured = ctx_ref.is_none();
-        let context = match ctx_ref.as_mut() {
-            Some(context) => {
-                context.check_compatible_with_surface(&surface)?;
+        let reused_context = ctx_ref.is_some();
+        let (surface, surface_configured) = if let Some(context) = ctx_ref.as_ref() {
+            let target = wgpu::SurfaceTargetUnsafe::RawHandle {
+                raw_display_handle: None,
+                raw_window_handle,
+            };
+            // Safety: The caller guarantees that the window handle is valid for the
+            // lifetime of this renderer.
+            let surface = unsafe {
                 context
-            }
-            None => ctx_ref.insert(WgpuContext::new(
-                instance,
-                &surface,
+                    .instance
+                    .create_surface_unsafe(target)
+                    .map_err(|e| anyhow::anyhow!("Failed to create surface: {e}"))?
+            };
+            context.check_compatible_with_surface(&surface)?;
+            (surface, false)
+        } else {
+            let (new_context, surface) = Self::create_surface_and_context(
+                window,
+                raw_window_handle,
                 &config,
                 compositor_gpu,
-            )?),
+                false,
+            )?;
+            *ctx_ref = Some(new_context);
+            (surface, true)
         };
+        let context_ms = total_started.elapsed().as_millis();
+
+        let context = ctx_ref
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("WgpuContext missing after initialization"))?;
 
         let atlas = Arc::new(WgpuAtlas::from_context(context));
-
-        Self::new_internal(
+        let renderer_started = std::time::Instant::now();
+        let renderer = Self::new_internal(
             Some(Rc::clone(&gpu_context)),
             context,
             surface,
@@ -359,7 +431,15 @@ impl WgpuRenderer {
             surface_configured,
             compositor_gpu,
             atlas,
-        )
+        )?;
+        log::info!(
+            "WgpuRenderer initialized in {}ms (context={}ms, pipelines_and_surface={}ms, reused_context={})",
+            total_started.elapsed().as_millis(),
+            context_ms,
+            renderer_started.elapsed().as_millis(),
+            reused_context
+        );
+        Ok(renderer)
     }
 
     #[cfg(target_family = "wasm")]
@@ -2227,13 +2307,12 @@ impl WgpuRenderer {
             // may need more time to come back (e.g. after suspend/resume).
             std::thread::sleep(std::time::Duration::from_millis(350));
 
-            let instance = WgpuContext::instance(Some(Box::new(window.clone())));
-            let surface = create_surface(&instance, window_handle.as_raw())?;
-            let new_context = WgpuContext::new_rejecting_software(
-                instance,
-                &surface,
+            let (new_context, surface) = Self::create_surface_and_context(
+                window,
+                window_handle.as_raw(),
                 &config,
                 self.compositor_gpu,
+                true,
             )?;
             *gpu_context.borrow_mut() = Some(new_context);
             surface

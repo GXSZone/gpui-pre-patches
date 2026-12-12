@@ -492,13 +492,41 @@ impl WgpuContext {
 
     #[cfg(not(target_family = "wasm"))]
     pub fn instance(display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> wgpu::Instance {
+        Self::instance_with_backends(wgpu::Backends::VULKAN | wgpu::Backends::GL, display)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn instance_with_backends(
+        backends: wgpu::Backends,
+        display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>,
+    ) -> wgpu::Instance {
         wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
+            backends,
             flags: wgpu::InstanceFlags::default(),
             backend_options: wgpu::BackendOptions::default(),
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
             display,
         })
+    }
+
+    /// Ordered backend probe stages for native window creation.
+    ///
+    /// Probing Vulkan alone first avoids eager Mesa EGL/OpenGL context initialization
+    /// on modern Vulkan desktops while lazily falling back to GL when Vulkan is absent.
+    /// Override via `GPUI_WGPU_BACKENDS` (`vulkan`, `gl`, `all`).
+    #[cfg(not(target_family = "wasm"))]
+    pub fn backend_stages() -> Vec<wgpu::Backends> {
+        Self::parse_backend_stages(std::env::var("GPUI_WGPU_BACKENDS").ok().as_deref())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn parse_backend_stages(raw: Option<&str>) -> Vec<wgpu::Backends> {
+        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("vulkan") | Some("vk") => vec![wgpu::Backends::VULKAN],
+            Some("gl") | Some("gles") | Some("opengl") => vec![wgpu::Backends::GL],
+            Some("all") | Some("both") => vec![wgpu::Backends::VULKAN | wgpu::Backends::GL],
+            _ => vec![wgpu::Backends::VULKAN, wgpu::Backends::GL],
+        }
     }
 
     pub fn check_compatible_with_surface(&self, surface: &wgpu::Surface<'_>) -> anyhow::Result<()> {
@@ -536,10 +564,12 @@ impl WgpuContext {
         bool,
         TextureFormat,
     )> {
+        let enum_started = std::time::Instant::now();
         let mut adapters: Vec<_> = instance.enumerate_adapters(wgpu::Backends::all()).await;
+        let enum_ms = enum_started.elapsed().as_millis();
 
         if adapters.is_empty() {
-            anyhow::bail!("No GPU adapters found");
+            anyhow::bail!("No GPU adapters found (enumerate_ms={enum_ms})");
         }
 
         if let Some(device_id) = device_id_filter {
@@ -549,7 +579,11 @@ impl WgpuContext {
         Self::sort_adapters(&mut adapters, device_id_filter, compositor_gpu);
 
         // Log all available adapters (in sorted order)
-        log::info!("Found {} GPU adapter(s):", adapters.len());
+        log::info!(
+            "Found {} GPU adapter(s) in {}ms:",
+            adapters.len(),
+            enum_ms
+        );
         for adapter in &adapters {
             let info = adapter.get_info();
             log::info!(
@@ -577,10 +611,12 @@ impl WgpuContext {
 
             log::info!("Testing adapter: {} ({:?})...", info.name, info.backend);
 
+            let device_started = std::time::Instant::now();
             match Self::try_adapter_with_surface(&adapter, surface, config).await {
                 Ok((device, queue, dual_source_blending, color_atlas_texture_format)) => {
                     log::info!(
-                        "Selected GPU (passed configuration test): {} ({:?})",
+                        "Selected GPU (passed configuration test in {}ms): {} ({:?})",
+                        device_started.elapsed().as_millis(),
                         info.name,
                         info.backend
                     );
@@ -853,6 +889,26 @@ mod tests {
         assert_eq!(
             parse_pci_id(&format!("{:#x}", 0x1234)).unwrap(),
             parse_pci_id(&format!("{:#X}", 0x1234)).unwrap(),
+        );
+    }
+
+    #[test]
+    fn backend_stages_default_to_vulkan_first_with_lazy_gl_fallback() {
+        assert_eq!(
+            super::WgpuContext::parse_backend_stages(None),
+            vec![wgpu::Backends::VULKAN, wgpu::Backends::GL]
+        );
+        assert_eq!(
+            super::WgpuContext::parse_backend_stages(Some("vulkan")),
+            vec![wgpu::Backends::VULKAN]
+        );
+        assert_eq!(
+            super::WgpuContext::parse_backend_stages(Some("GL")),
+            vec![wgpu::Backends::GL]
+        );
+        assert_eq!(
+            super::WgpuContext::parse_backend_stages(Some("all")),
+            vec![wgpu::Backends::VULKAN | wgpu::Backends::GL]
         );
     }
 }
