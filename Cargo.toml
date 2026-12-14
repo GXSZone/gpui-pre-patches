@@ -3,4 +3,10 @@ resolver = "3"
 members = [
     "gpui-pre-wgpu",
     "gpui-pre-linux",
+    "gpui-pre-apple",
+    "gpui-pre-macos",
 ]
+
+[patch.crates-io]
+gpui-pre-wgpu = { path = "gpui-pre-wgpu" }
+gpui-pre-apple = { path = "gpui-pre-apple" }
