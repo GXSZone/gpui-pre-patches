@@ -43,7 +43,10 @@ screen-capture = [
     "gpui/screen-capture",
     "scap",
 ]
-test-support = ["gpui/test-support"]
+test-support = [
+    "gpui/test-support",
+    "gpui_swrast/test-support",
+]
 wayland = [
     "dep:accesskit_unix",
     "gpui_wgpu",
@@ -129,6 +132,10 @@ version = "0.3.34"
 version = "=0.3.16"
 default-features = false
 package = "gpui-pre"
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.gpui_swrast]
+path = "../gpui-pre-swrast"
+package = "gpui-pre-swrast"
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.gpui_util]
 version = "=0.3.16"

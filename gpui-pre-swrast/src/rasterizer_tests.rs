@@ -75,7 +75,7 @@ fn raw_background_abi_decodes_solid_linear_gradient_slash_and_checkerboard() {
 #[test]
 fn transparent_rounded_quad_has_zero_alpha_outside_corners_and_smooth_aa_ring() {
     let mut rasterizer = SceneRasterizer::new();
-    let atlas = ShmAtlas::new();
+    let atlas = CpuAtlas::new();
     let mut scene = Scene::default();
     let bounds = scaled_bounds(4.0, 4.0, 40.0, 24.0);
     scene.insert_primitive(Quad {
@@ -133,7 +133,7 @@ fn transparent_rounded_quad_has_zero_alpha_outside_corners_and_smooth_aa_ring() 
 #[test]
 fn solid_and_dashed_borders_and_gradients_render_accurately() {
     let mut rasterizer = SceneRasterizer::new();
-    let atlas = ShmAtlas::new();
+    let atlas = CpuAtlas::new();
     let mut scene = Scene::default();
     let bounds = scaled_bounds(2.0, 2.0, 60.0, 30.0);
     scene.insert_primitive(Quad {
@@ -192,7 +192,7 @@ fn solid_and_dashed_borders_and_gradients_render_accurately() {
 #[test]
 fn drop_shadow_span_optimization_matches_exact_formula_and_fades_monotonically() {
     let mut rasterizer = SceneRasterizer::new();
-    let atlas = ShmAtlas::new();
+    let atlas = CpuAtlas::new();
     let mut scene = Scene::default();
     let outer = scaled_bounds(0.0, 0.0, 80.0, 48.0);
     let shape = scaled_bounds(12.0, 12.0, 56.0, 24.0);
@@ -271,7 +271,7 @@ fn vector_path_fills_triangle_and_respects_content_mask() -> Result<()> {
     scene.finish();
 
     let mut rasterizer = SceneRasterizer::new();
-    let atlas = ShmAtlas::new();
+    let atlas = CpuAtlas::new();
     let mut fb = vec![0u32; 32 * 32];
     rasterizer.draw_scene(
         &scene,
@@ -318,7 +318,7 @@ fn straight_and_wavy_underlines_render_inside_bounds() {
     scene.finish();
 
     let mut rasterizer = SceneRasterizer::new();
-    let atlas = ShmAtlas::new();
+    let atlas = CpuAtlas::new();
     let mut fb = vec![0u32; 32 * 20];
     rasterizer.draw_scene(
         &scene,
@@ -343,7 +343,7 @@ fn straight_and_wavy_underlines_render_inside_bounds() {
 
 #[test]
 fn monochrome_and_subpixel_sprites_render_aligned_rotated_and_subpixel_blended() -> Result<()> {
-    let atlas = ShmAtlas::new();
+    let atlas = CpuAtlas::new();
     let mono_key = AtlasKey::Glyph(RenderGlyphParams {
         font_id: FontId(0),
         glyph_id: GlyphId(1),
@@ -484,7 +484,7 @@ fn monochrome_and_subpixel_sprites_render_aligned_rotated_and_subpixel_blended()
 #[test]
 fn polychrome_sprite_supports_subtile_cover_crop_rounded_clip_grayscale_and_downsampling()
 -> Result<()> {
-    let atlas = ShmAtlas::new();
+    let atlas = CpuAtlas::new();
     // Build an 8x8 BGRA image where the left 4 columns are pure blue and right 4 columns are pure red.
     let mut bgra = Vec::with_capacity(8 * 8 * 4);
     for _y in 0..8 {
@@ -621,7 +621,7 @@ fn property_premultiplied_alpha_and_clip_mask_invariants_hold_for_arbitrary_scen
 
     let mut rng = XorShift64(0xC0FF_EE42_9977_1357);
     let mut rasterizer = SceneRasterizer::new();
-    let atlas = ShmAtlas::new();
+    let atlas = CpuAtlas::new();
 
     let glyph_tile = atlas
         .get_or_insert_with(
@@ -834,4 +834,166 @@ fn property_premultiplied_alpha_and_clip_mask_invariants_hold_for_arbitrary_scen
         }
     }
     Ok(())
+}
+
+#[test]
+fn strided_framebuffer_preserves_row_padding_and_matches_tight_layout() {
+    let mut rasterizer = SceneRasterizer::new();
+    let atlas = CpuAtlas::new();
+    let mut scene = Scene::default();
+    let bounds = scaled_bounds(3.0, 2.0, 21.0, 14.0);
+    scene.insert_primitive(Quad {
+        order: 0,
+        border_style: BorderStyle::Solid,
+        bounds,
+        content_mask: ContentMask { bounds },
+        background: hsla(0.58, 0.85, 0.5, 0.75).into(),
+        border_color: gpui::white(),
+        corner_radii: Corners::all(ScaledPixels(4.0)),
+        border_widths: Edges::all(ScaledPixels(1.5)),
+    });
+    scene.finish();
+
+    let w = 29usize;
+    let h = 20usize;
+    let stride = 40usize;
+    let size = Size {
+        width: DevicePixels(w as i32),
+        height: DevicePixels(h as i32),
+    };
+
+    for transparent in [true, false] {
+        let mut tight = vec![0u32; w * h];
+        rasterizer.draw_scene(&scene, &atlas, &mut tight, size, transparent);
+
+        const SENTINEL: u32 = 0xDEAD_BEEF;
+        let mut strided = vec![SENTINEL; stride * h];
+        rasterizer.draw_scene_strided(&scene, &atlas, &mut strided, size, stride, transparent);
+
+        for y in 0..h {
+            for x in 0..w {
+                assert_eq!(
+                    strided[y * stride + x],
+                    tight[y * w + x],
+                    "pixel ({x}, {y}) diverged in strided mode (transparent={transparent})"
+                );
+            }
+            for x in w..stride {
+                assert_eq!(
+                    strided[y * stride + x],
+                    SENTINEL,
+                    "padding pixel ({x}, {y}) was overwritten"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn linear_monochrome_mode_matches_metal_shader_without_gamma_boost() -> Result<()> {
+    let atlas = CpuAtlas::new();
+    let glyph_tile = atlas
+        .get_or_insert_with(
+            AtlasKey::Glyph(RenderGlyphParams {
+                font_id: FontId(0),
+                glyph_id: GlyphId(99),
+                font_size: Pixels::from(14.0),
+                subpixel_variant: Point { x: 0, y: 0 },
+                scale_factor: 2.0,
+                is_emoji: false,
+                subpixel_rendering: false,
+                dilation: 0,
+            }),
+            &mut || {
+                Ok(Some((
+                    Size {
+                        width: DevicePixels(4),
+                        height: DevicePixels(4),
+                    },
+                    Cow::Owned(vec![128u8; 16]),
+                )))
+            },
+        )?
+        .expect("glyph tile");
+
+    let mut scene = Scene::default();
+    let bounds = scaled_bounds(2.0, 2.0, 4.0, 4.0);
+    scene.insert_primitive(MonochromeSprite {
+        order: 0,
+        bounds,
+        content_mask: ContentMask { bounds },
+        color: gpui::white(),
+        tile: glyph_tile,
+        transformation: TransformationMatrix::unit(),
+        animation: SpriteAnimationId::NONE,
+    });
+    scene.finish();
+
+    let mut linear = SceneRasterizer::new();
+    linear.set_apply_font_gamma(false);
+    let mut fb_linear = vec![0u32; 8 * 8];
+    linear.draw_scene(
+        &scene,
+        &atlas,
+        &mut fb_linear,
+        Size {
+            width: DevicePixels(8),
+            height: DevicePixels(8),
+        },
+        true,
+    );
+
+    let (a, r, g, b) = unpack_argb(fb_linear[3 * 8 + 3]);
+    assert_eq!((a, r, g, b), (128, 128, 128, 128));
+    assert_premultiplied_invariant(&fb_linear);
+
+    atlas.clear();
+    assert_eq!(atlas.texture_bytes(glyph_tile.texture_id), 0);
+    Ok(())
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn native_view_batch_erases_underlying_pixels_to_transparent() {
+    let mut rasterizer = SceneRasterizer::new();
+    let atlas = CpuAtlas::new();
+    let mut scene = Scene::default();
+    let full = scaled_bounds(0.0, 0.0, 16.0, 16.0);
+    scene.insert_primitive(Quad {
+        order: 0,
+        border_style: BorderStyle::Solid,
+        bounds: full,
+        content_mask: ContentMask { bounds: full },
+        background: gpui::blue().into(),
+        border_color: Hsla::default(),
+        corner_radii: Corners::default(),
+        border_widths: Edges::default(),
+    });
+    let hole = scaled_bounds(4.0, 4.0, 8.0, 8.0);
+    scene.insert_primitive(gpui::PaintNativeView {
+        order: 1,
+        id: gpui::NativeViewId::for_test(1),
+        hitbox_id: gpui::HitboxId::placeholder(),
+        bounds: hole,
+        content_mask: ContentMask { bounds: full },
+        background: Hsla::default(),
+    });
+    scene.finish();
+
+    let mut fb = vec![0u32; 16 * 16];
+    rasterizer.draw_scene(
+        &scene,
+        &atlas,
+        &mut fb,
+        Size {
+            width: DevicePixels(16),
+            height: DevicePixels(16),
+        },
+        false,
+    );
+
+    // Pixels inside the native view rect must be punched out to fully transparent.
+    assert_eq!(fb[8 * 16 + 8], 0x0000_0000);
+    // Pixels outside remain opaque blue.
+    assert_eq!(fb[16 + 1], 0xFF00_00FF);
 }

@@ -1,7 +1,8 @@
 //! Pure 2D software rasterizer for GPUI [`Scene`] primitives.
 //!
 //! Produces premultiplied ARGB8888 (`0xAA_RR_GG_BB`, little-endian `[B, G, R, A]`) pixels matching
-//! both Wayland `wl_shm::Format::Argb8888` / `Xrgb8888` and X11 32-bpp TrueColor ZPixmap layouts.
+//! Wayland `wl_shm::Format::Argb8888` / `Xrgb8888`, X11 32-bpp TrueColor ZPixmap, and Apple
+//! `IOSurface` `kCVPixelFormatType_32BGRA` layouts.
 
 use std::f32::consts::PI;
 
@@ -12,7 +13,7 @@ use gpui::{
     Underline, get_gamma_correction_ratios,
 };
 
-use crate::linux::shm_atlas::{ShmAtlas, ShmAtlasBackend, ShmTileData};
+use crate::atlas::{CpuAtlas, CpuAtlasBackend, CpuTileData};
 
 const GRAYSCALE_FACTORS: [f32; 3] = [0.2126, 0.7152, 0.0722];
 
@@ -84,8 +85,9 @@ impl FontGammaConfig {
 }
 
 /// Reusable scratch allocations and font gamma parameters across frames.
-pub(crate) struct SceneRasterizer {
+pub struct SceneRasterizer {
     gamma: FontGammaConfig,
+    apply_font_gamma: bool,
     is_bgr_subpixel: bool,
     path_paints: Vec<PathPaint>,
     path_curves: Vec<PathCurve>,
@@ -99,9 +101,10 @@ impl Default for SceneRasterizer {
 }
 
 impl SceneRasterizer {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             gamma: FontGammaConfig::from_env(),
+            apply_font_gamma: true,
             is_bgr_subpixel: false,
             path_paints: Vec::new(),
             path_curves: Vec::new(),
@@ -109,35 +112,75 @@ impl SceneRasterizer {
         }
     }
 
+    /// Controls whether monochrome text sprites apply gamma/contrast LUT curves.
+    ///
+    /// Linux FreeType/swash glyphs need `true` to match `shaders.wgsl`; Apple CoreText glyphs
+    /// already bake luminance dilation into the mask and match `shaders.metal` with `false`.
     #[inline]
-    pub(crate) fn set_subpixel_layout(&mut self, is_bgr: bool) {
+    pub fn set_apply_font_gamma(&mut self, enabled: bool) {
+        self.apply_font_gamma = enabled;
+    }
+
+    #[inline]
+    pub fn set_subpixel_layout(&mut self, is_bgr: bool) {
         self.is_bgr_subpixel = is_bgr;
     }
 
-    /// Rasterizes `scene` into `target` (`width * height` premultiplied `0xAARRGGBB` pixels).
-    pub(crate) fn draw_scene(
+    /// Rasterizes `scene` into tightly packed `target` (`width * height` premultiplied `0xAARRGGBB`
+    /// pixels).
+    pub fn draw_scene(
         &mut self,
         scene: &Scene,
-        atlas: &ShmAtlas,
+        atlas: &CpuAtlas,
         target: &mut [u32],
         size: Size<DevicePixels>,
         transparent: bool,
     ) {
         let width = size.width.0.max(0) as usize;
+        self.draw_scene_strided(scene, atlas, target, size, width, transparent);
+    }
+
+    /// Rasterizes `scene` into `target` with an explicit row stride in `u32` pixels
+    /// (`stride_pixels >= width`), preserving any trailing row alignment padding (e.g., Apple
+    /// `IOSurface` 16/64-byte aligned rows).
+    pub fn draw_scene_strided(
+        &mut self,
+        scene: &Scene,
+        atlas: &CpuAtlas,
+        target: &mut [u32],
+        size: Size<DevicePixels>,
+        stride_pixels: usize,
+        transparent: bool,
+    ) {
+        let width = size.width.0.max(0) as usize;
         let height = size.height.0.max(0) as usize;
-        let Some(pixel_count) = width.checked_mul(height) else {
-            return;
-        };
-        if pixel_count == 0 || target.len() < pixel_count {
+        if width == 0 || height == 0 || stride_pixels < width {
             return;
         }
-        let fb = &mut target[..pixel_count];
+        let Some(required_len) = height
+            .checked_sub(1)
+            .and_then(|rows| rows.checked_mul(stride_pixels))
+            .and_then(|offset| offset.checked_add(width))
+        else {
+            return;
+        };
+        if target.len() < required_len {
+            return;
+        }
+        let fb = &mut target[..required_len];
         let clear_pixel = if transparent {
             0x0000_0000
         } else {
             0xFF00_0000
         };
-        fb.fill(clear_pixel);
+        if stride_pixels == width {
+            fb.fill(clear_pixel);
+        } else {
+            for y in 0..height {
+                let row_start = y * stride_pixels;
+                fb[row_start..row_start + width].fill(clear_pixel);
+            }
+        }
 
         self.path_paints.clear();
         self.path_curves.clear();
@@ -164,7 +207,7 @@ impl SceneRasterizer {
 
         let mut canvas = Canvas {
             pixels: fb,
-            width,
+            stride: stride_pixels,
             viewport,
         };
 
@@ -199,7 +242,13 @@ impl SceneRasterizer {
                 }
                 PrimitiveBatch::MonochromeSprites { range, .. } => {
                     for sprite in &scene.monochrome_sprites[range] {
-                        draw_monochrome_sprite(&mut canvas, sprite, atlas_backend, &self.gamma);
+                        draw_monochrome_sprite(
+                            &mut canvas,
+                            sprite,
+                            atlas_backend,
+                            &self.gamma,
+                            self.apply_font_gamma,
+                        );
                     }
                 }
                 PrimitiveBatch::SubpixelSprites { range, .. } => {
@@ -218,13 +267,37 @@ impl SceneRasterizer {
                         draw_polychrome_sprite(&mut canvas, sprite, atlas_backend);
                     }
                 }
-                PrimitiveBatch::Surfaces(_) | PrimitiveBatch::NativeViews(_) => {}
+                PrimitiveBatch::NativeViews(range) => {
+                    // Punch a transparent hole through the layer so native subviews placed beneath
+                    // the GPUI view show through identically to Metal's `native_view_fragment`.
+                    for native_view in &scene.native_views[range] {
+                        if let Some(clip) = ClipRect::from_bounds_intersected(
+                            native_view.bounds,
+                            native_view.content_mask.bounds,
+                            canvas.viewport,
+                        ) {
+                            for y in clip.y0..clip.y1 {
+                                canvas.row_mut(y, clip.x0, clip.x1).fill(0x0000_0000);
+                            }
+                        }
+                    }
+                }
+                PrimitiveBatch::Surfaces(_) => {}
             }
         }
 
-        if !transparent {
-            for px in canvas.pixels.iter_mut() {
-                *px |= 0xFF00_0000;
+        if !transparent && scene.native_views.is_empty() {
+            if stride_pixels == width {
+                for px in canvas.pixels.iter_mut() {
+                    *px |= 0xFF00_0000;
+                }
+            } else {
+                for y in 0..height {
+                    let row_start = y * stride_pixels;
+                    for px in &mut canvas.pixels[row_start..row_start + width] {
+                        *px |= 0xFF00_0000;
+                    }
+                }
             }
         }
     }
@@ -232,16 +305,15 @@ impl SceneRasterizer {
 
 struct Canvas<'a> {
     pixels: &'a mut [u32],
-    width: usize,
+    stride: usize,
     viewport: ClipRect,
 }
 
 impl Canvas<'_> {
     #[inline]
     fn row_mut(&mut self, y: i32, x0: i32, x1: i32) -> &mut [u32] {
-        let start = (y as usize) * self.width + (x0 as usize);
-        let end = (y as usize) * self.width + (x1 as usize);
-        &mut self.pixels[start..end]
+        let row_start = (y as usize) * self.stride;
+        &mut self.pixels[row_start + (x0 as usize)..row_start + (x1 as usize)]
     }
 }
 
@@ -424,7 +496,7 @@ fn srgba_to_linear(c: [f32; 4]) -> [f32; 4] {
 
 #[inline]
 fn linear_srgb_to_oklab(c: [f32; 4]) -> [f32; 4] {
-    let l = 0.412_221_48 * c[0] + 0.536_332_55 * c[1] + 0.051_445_995 * c[2];
+    let l = 0.412_221_5 * c[0] + 0.536_332_55 * c[1] + 0.051_445_995 * c[2];
     let m = 0.211_903_5 * c[0] + 0.680_699_5 * c[1] + 0.107_396_96 * c[2];
     let s = 0.088_302_46 * c[0] + 0.281_718_85 * c[1] + 0.629_978_7 * c[2];
     let l_ = l.cbrt();
@@ -895,18 +967,16 @@ fn eval_quad_fragment(
         if quad.border_style == BorderStyle::Dashed {
             b_col[3] *= eval_dashed_border_alpha(
                 quad,
-                unrounded,
-                is_near_rounded_corner,
-                local_x,
-                local_y,
-                sw,
-                sh,
-                cx,
-                cy,
-                cc_x,
-                cc_y,
-                corner_radius,
-                antialias_threshold,
+                DashedBorderSample {
+                    unrounded,
+                    is_near_rounded_corner,
+                    point: [local_x, local_y],
+                    size: [sw, sh],
+                    center_offset: [cx, cy],
+                    corner_offset: [cc_x, cc_y],
+                    corner_radius,
+                    antialias_threshold,
+                },
             );
         }
         b_col[3] *= (antialias_threshold - inner_sdf).clamp(0.0, 1.0);
@@ -916,21 +986,28 @@ fn eval_quad_fragment(
     pack_premul_rgba_f32(color, (antialias_threshold - outer_sdf).clamp(0.0, 1.0))
 }
 
-fn eval_dashed_border_alpha(
-    quad: &Quad,
+struct DashedBorderSample {
     unrounded: bool,
     is_near_rounded_corner: bool,
-    point_x: f32,
-    point_y: f32,
-    size_x: f32,
-    size_y: f32,
-    cx: f32,
-    cy: f32,
-    cc_x: f32,
-    cc_y: f32,
+    point: [f32; 2],
+    size: [f32; 2],
+    center_offset: [f32; 2],
+    corner_offset: [f32; 2],
     corner_radius: f32,
     antialias_threshold: f32,
-) -> f32 {
+}
+
+fn eval_dashed_border_alpha(quad: &Quad, s: DashedBorderSample) -> f32 {
+    let DashedBorderSample {
+        unrounded,
+        is_near_rounded_corner,
+        point: [point_x, point_y],
+        size: [size_x, size_y],
+        center_offset: [cx, cy],
+        corner_offset: [cc_x, cc_y],
+        corner_radius,
+        antialias_threshold,
+    } = s;
     const DASH_LEN_PER_W: f32 = 2.0;
     const DASH_GAP_PER_W: f32 = 1.0;
     const DASH_PERIOD_PER_W: f32 = DASH_LEN_PER_W + DASH_GAP_PER_W;
@@ -1519,8 +1596,15 @@ fn apply_alpha_correction(a: f32, b: f32, g: [f32; 4]) -> f32 {
     (a + a * (1.0 - a) * corr).clamp(0.0, 1.0)
 }
 
-fn build_mono_lut(rgba: [f32; 4], cfg: &FontGammaConfig) -> [u32; 256] {
+fn build_mono_lut(rgba: [f32; 4], cfg: &FontGammaConfig, apply_font_gamma: bool) -> [u32; 256] {
     let mut lut = [0u32; 256];
+    if !apply_font_gamma {
+        for (i, entry) in lut.iter_mut().enumerate().skip(1) {
+            let sample = i as f32 * (1.0 / 255.0);
+            *entry = pack_premul_rgba_f32(rgba, sample);
+        }
+        return lut;
+    }
     let rgb = [rgba[0], rgba[1], rgba[2]];
     let k = light_on_dark_contrast(cfg.grayscale_enhanced_contrast, rgb);
     let brightness = color_brightness(rgb);
@@ -1555,9 +1639,9 @@ fn is_identity_transform(m: &TransformationMatrix) -> bool {
 }
 
 #[inline]
-fn sample_mono_bilinear(tile_data: &ShmTileData, tile: &AtlasTile, u: f32, v: f32) -> u8 {
-    let tx0 = tile.bounds.origin.x.0.max(0) as i32;
-    let ty0 = tile.bounds.origin.y.0.max(0) as i32;
+fn sample_mono_bilinear(tile_data: &CpuTileData, tile: &AtlasTile, u: f32, v: f32) -> u8 {
+    let tx0 = tile.bounds.origin.x.0.max(0);
+    let ty0 = tile.bounds.origin.y.0.max(0);
     let tw = tile.bounds.size.width.0.max(0);
     let th = tile.bounds.size.height.0.max(0);
     if tw == 0 || th == 0 || tile_data.width == 0 || tile_data.height == 0 {
@@ -1587,7 +1671,7 @@ fn sample_mono_bilinear(tile_data: &ShmTileData, tile: &AtlasTile, u: f32, v: f3
 }
 
 #[inline]
-fn sample_bgra_bilinear(tile_data: &ShmTileData, tile: &AtlasTile, u: f32, v: f32) -> [u8; 4] {
+fn sample_bgra_bilinear(tile_data: &CpuTileData, tile: &AtlasTile, u: f32, v: f32) -> [u8; 4] {
     let tx0 = tile.bounds.origin.x.0.max(0);
     let ty0 = tile.bounds.origin.y.0.max(0);
     let tw = tile.bounds.size.width.0.max(0);
@@ -1659,8 +1743,9 @@ fn transformed_aabb(
 fn draw_monochrome_sprite(
     canvas: &mut Canvas<'_>,
     sprite: &MonochromeSprite,
-    atlas: &ShmAtlasBackend,
+    atlas: &CpuAtlasBackend,
     gamma: &FontGammaConfig,
+    apply_font_gamma: bool,
 ) {
     let rgba = hsla_to_rgba(sprite.color);
     if rgba[3] <= 0.0 || sprite.bounds.size.width.0 <= 0.0 || sprite.bounds.size.height.0 <= 0.0 {
@@ -1669,7 +1754,7 @@ fn draw_monochrome_sprite(
     let Some(tile_data) = atlas.tile(sprite.tile.tile_id) else {
         return;
     };
-    let lut = build_mono_lut(rgba, gamma);
+    let lut = build_mono_lut(rgba, gamma, apply_font_gamma);
 
     // Fast path: axis-aligned 1:1 integer-positioned glyph or icon.
     if is_identity_transform(&sprite.transformation) {
@@ -1781,7 +1866,7 @@ fn draw_monochrome_sprite(
 fn draw_subpixel_sprite(
     canvas: &mut Canvas<'_>,
     sprite: &SubpixelSprite,
-    atlas: &ShmAtlasBackend,
+    atlas: &CpuAtlasBackend,
     gamma: &FontGammaConfig,
     is_bgr_display: bool,
 ) {
@@ -1947,15 +2032,13 @@ fn draw_subpixel_sprite(
 
 #[inline]
 fn sample_bgra_downsampled(
-    tile_data: &ShmTileData,
+    tile_data: &CpuTileData,
     tile: &AtlasTile,
-    u0: f32,
-    v0: f32,
-    u1: f32,
-    v1: f32,
-    taps_x: u32,
-    taps_y: u32,
+    uv: [f32; 4],
+    taps: [u32; 2],
 ) -> [u8; 4] {
+    let [u0, v0, u1, v1] = uv;
+    let [taps_x, taps_y] = taps;
     let mut acc = [0u32; 4];
     let inv_tx = 1.0 / taps_x as f32;
     let inv_ty = 1.0 / taps_y as f32;
@@ -2014,7 +2097,7 @@ fn pack_polychrome_bgra(bgra: [u8; 4], alpha_factor: f32, grayscale: bool) -> u3
 fn draw_polychrome_sprite(
     canvas: &mut Canvas<'_>,
     sprite: &PolychromeSprite,
-    atlas: &ShmAtlasBackend,
+    atlas: &CpuAtlasBackend,
 ) {
     let opacity = sprite.opacity.clamp(0.0, 1.0);
     let bw = sprite.bounds.size.width.0;
@@ -2137,7 +2220,12 @@ fn draw_polychrome_sprite(
             let bgra = if multi_tap {
                 let u0 = (x as f32 - ox) * inv_bw;
                 let u1 = ((x + 1) as f32 - ox) * inv_bw;
-                sample_bgra_downsampled(tile_data, &sprite.tile, u0, v0, u1, v1, taps_x, taps_y)
+                sample_bgra_downsampled(
+                    tile_data,
+                    &sprite.tile,
+                    [u0, v0, u1, v1],
+                    [taps_x, taps_y],
+                )
             } else {
                 let u_mid = (px - ox) * inv_bw;
                 sample_bgra_bilinear(tile_data, &sprite.tile, u_mid, v_mid)

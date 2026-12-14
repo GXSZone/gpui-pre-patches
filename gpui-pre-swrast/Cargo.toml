@@ -1,0 +1,16 @@
+[package]
+edition = "2024"
+name = "gpui-pre-swrast"
+version = "0.3.16"
+publish = false
+license = "Apache-2.0"
+description = "Shared CPU 2D software rasterizer and sprite atlas for gpui-pre platform backends"
+
+[features]
+default = []
+test-support = ["gpui/test-support"]
+
+[dependencies]
+anyhow = "1.0.86"
+gpui = { version = "=0.3.16", default-features = false, package = "gpui-pre" }
+parking_lot = "0.12.1"

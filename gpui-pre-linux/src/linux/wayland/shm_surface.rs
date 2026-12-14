@@ -18,8 +18,8 @@ use wayland_client::{
 };
 
 use crate::linux::{
-    WaylandClientStatePtr, rasterizer::SceneRasterizer, renderer::MAX_SHM_TEXTURE_SIZE,
-    shm_atlas::ShmAtlas, shm_backing::AnonymousShmMapping,
+    SceneRasterizer, ShmAtlas, WaylandClientStatePtr, renderer::MAX_SHM_TEXTURE_SIZE,
+    shm_backing::AnonymousShmMapping,
 };
 
 const MAX_ACTIVE_SHM_SLOTS: usize = 3;

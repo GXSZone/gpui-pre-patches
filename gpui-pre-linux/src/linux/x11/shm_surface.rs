@@ -17,8 +17,8 @@ use x11rb::{
 };
 
 use crate::linux::{
-    rasterizer::SceneRasterizer, renderer::MAX_SHM_TEXTURE_SIZE, shm_atlas::ShmAtlas,
-    shm_backing::AnonymousShmMapping, x11::xcb_flush,
+    SceneRasterizer, ShmAtlas, renderer::MAX_SHM_TEXTURE_SIZE, shm_backing::AnonymousShmMapping,
+    x11::xcb_flush,
 };
 
 struct X11ShmSegment {

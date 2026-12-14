@@ -1,4 +1,4 @@
-//! CPU-backed sprite atlas for software rasterization on Linux.
+//! CPU-backed sprite atlas for software rasterization.
 
 use std::borrow::Cow;
 
@@ -10,7 +10,7 @@ use gpui::{
 use parking_lot::{RwLock, RwLockReadGuard};
 
 /// Pixel payload stored for a single tile in the CPU sprite atlas.
-pub(crate) struct ShmTileData {
+pub struct CpuTileData {
     pub width: u32,
     pub height: u32,
     pub kind: AtlasTextureKind,
@@ -24,18 +24,32 @@ pub(crate) struct ShmTileData {
 /// standalone images receive dedicated texture indices so GPUI's `WindowImageAtlasCache`
 /// tracks and evicts inactive image memory per image.
 #[derive(Default)]
-pub(crate) struct ShmAtlasBackend {
-    tiles: Vec<Option<ShmTileData>>,
+pub struct CpuAtlasBackend {
+    tiles: Vec<Option<CpuTileData>>,
     free_tile_indices: Vec<u32>,
     shared_kind_bytes: [usize; 3],
     image_texture_bytes: Vec<usize>,
     free_image_texture_indices: Vec<u32>,
 }
 
-impl ShmAtlasBackend {
+impl CpuAtlasBackend {
     #[inline]
-    pub(crate) fn tile(&self, id: TileId) -> Option<&ShmTileData> {
+    pub fn tile(&self, id: TileId) -> Option<&CpuTileData> {
         self.tiles.get(id.0 as usize)?.as_ref()
+    }
+
+    pub(crate) fn shrink_if_empty(&mut self) {
+        if self.tiles.iter().all(Option::is_none) {
+            self.tiles.clear();
+            self.tiles.shrink_to_fit();
+            self.free_tile_indices.clear();
+            self.free_tile_indices.shrink_to_fit();
+            self.image_texture_bytes.clear();
+            self.image_texture_bytes.shrink_to_fit();
+            self.free_image_texture_indices.clear();
+            self.free_image_texture_indices.shrink_to_fit();
+            self.shared_kind_bytes = [0; 3];
+        }
     }
 
     #[inline]
@@ -56,7 +70,7 @@ impl ShmAtlasBackend {
     }
 }
 
-impl AtlasBackend for ShmAtlasBackend {
+impl AtlasBackend for CpuAtlasBackend {
     fn insert(
         &mut self,
         kind: AtlasTextureKind,
@@ -81,7 +95,7 @@ impl AtlasBackend for ShmAtlasBackend {
         stored[..copy_len].copy_from_slice(&bytes[..copy_len]);
 
         let tile_index = if let Some(reused) = self.free_tile_indices.pop() {
-            self.tiles[reused as usize] = Some(ShmTileData {
+            self.tiles[reused as usize] = Some(CpuTileData {
                 width,
                 height,
                 kind,
@@ -91,7 +105,7 @@ impl AtlasBackend for ShmAtlasBackend {
         } else {
             let index = u32::try_from(self.tiles.len())
                 .map_err(|_| anyhow::anyhow!("CPU atlas tile count exceeded u32::MAX"))?;
-            self.tiles.push(Some(ShmTileData {
+            self.tiles.push(Some(CpuTileData {
                 width,
                 height,
                 kind,
@@ -166,22 +180,29 @@ impl AtlasBackend for ShmAtlasBackend {
     }
 }
 
-/// Thread-safe sprite atlas backed by [`ShmAtlasBackend`].
+/// Thread-safe sprite atlas backed by [`CpuAtlasBackend`].
 #[derive(Default)]
-pub(crate) struct ShmAtlas(RwLock<AtlasState<ShmAtlasBackend>>);
+pub struct CpuAtlas(RwLock<AtlasState<CpuAtlasBackend>>);
 
-impl ShmAtlas {
-    pub(crate) fn new() -> Self {
+impl CpuAtlas {
+    pub fn new() -> Self {
         Self::default()
     }
 
     #[inline]
-    pub(crate) fn read_state(&self) -> RwLockReadGuard<'_, AtlasState<ShmAtlasBackend>> {
+    pub fn read_state(&self) -> RwLockReadGuard<'_, AtlasState<CpuAtlasBackend>> {
         self.0.read()
+    }
+
+    /// Evicts every cached tile and shrinks internal slot buffers to release CPU memory.
+    pub fn clear(&self) {
+        let mut guard = self.0.write();
+        guard.remove_where(&mut |_: &AtlasKey| true);
+        guard.backend.shrink_if_empty();
     }
 }
 
-impl PlatformAtlas for ShmAtlas {
+impl PlatformAtlas for CpuAtlas {
     fn get_or_insert_with<'a>(
         &self,
         key: AtlasKey,
@@ -235,7 +256,7 @@ mod tests {
 
     #[test]
     fn coalesces_glyph_textures_and_isolates_image_texture_budgets_with_slot_reuse() -> Result<()> {
-        let atlas = ShmAtlas::new();
+        let atlas = CpuAtlas::new();
         let glyph_size = Size {
             width: DevicePixels(8),
             height: DevicePixels(12),
