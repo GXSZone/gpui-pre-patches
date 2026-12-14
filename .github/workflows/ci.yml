@@ -40,4 +40,4 @@ jobs:
           cargo check -p gpui-pre-apple --features "font-kit,test-support"
           cargo check -p gpui-pre-macos --features "font-kit,test-support"
       - name: Test gpui-pre-apple software and Metal renderer suite
-        run: cargo test -p gpui-pre-apple --features "font-kit,test-support" --lib
+        run: cargo test -p gpui-pre-apple --features test-support --lib -- --nocapture
