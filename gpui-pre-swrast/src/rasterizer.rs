@@ -2220,12 +2220,7 @@ fn draw_polychrome_sprite(
             let bgra = if multi_tap {
                 let u0 = (x as f32 - ox) * inv_bw;
                 let u1 = ((x + 1) as f32 - ox) * inv_bw;
-                sample_bgra_downsampled(
-                    tile_data,
-                    &sprite.tile,
-                    [u0, v0, u1, v1],
-                    [taps_x, taps_y],
-                )
+                sample_bgra_downsampled(tile_data, &sprite.tile, [u0, v0, u1, v1], [taps_x, taps_y])
             } else {
                 let u_mid = (px - ox) * inv_bw;
                 sample_bgra_bilinear(tile_data, &sprite.tile, u_mid, v_mid)

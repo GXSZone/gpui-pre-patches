@@ -41,7 +41,10 @@ font-kit = [
     "dep:pathfinder_geometry",
 ]
 runtime_shaders = []
-test-support = ["gpui/test-support"]
+test-support = [
+    "gpui/test-support",
+    "gpui_swrast/test-support",
+]
 
 [lib]
 name = "gpui_apple"
@@ -95,6 +98,10 @@ package = "zed-font-kit"
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.futures]
 version = "0.3.34"
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.gpui_swrast]
+path = "../gpui-pre-swrast"
+package = "gpui-pre-swrast"
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.gpui_util]
 version = "=0.3.16"
@@ -214,6 +221,17 @@ features = [
 ]
 default-features = false
 
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.objc2-io-surface]
+version = "0.3.2"
+features = [
+    "std",
+    "IOSurfaceRef",
+    "IOSurfaceTypes",
+    "libc",
+    "objc2-core-foundation",
+]
+default-features = false
+
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.objc2-metal]
 version = "0.3.2"
 features = [
@@ -247,7 +265,7 @@ features = [
     "std",
     "CALayer",
     "CAMetalLayer",
-    "objc2-metal",
+    "CATransaction",
     "CADisplayLink",
     "objc2-core-foundation",
     "objc2-core-graphics",

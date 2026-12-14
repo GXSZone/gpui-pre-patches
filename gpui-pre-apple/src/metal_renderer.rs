@@ -1,10 +1,13 @@
 use crate::metal_atlas::MetalAtlas;
+use crate::software_renderer::{AppleRendererMode, SoftwareRenderer, selected_apple_renderer_mode};
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
 use gpui::{
-    AtlasTextureId, Bounds, ContentMask, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch,
-    ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
+    AtlasKey, AtlasTextureId, AtlasTile, Bounds, ContentMask, DevicePixels, PaintSurface,
+    PaintedPath, PlatformAtlas, PrimitiveBatch, ScaledPixels, Scene, Size, quad_depth,
+    quad_depth_scale, size,
 };
+use gpui_swrast::CpuAtlas;
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use image::RgbaImage;
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
@@ -31,12 +34,12 @@ use objc2_metal::{
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
-use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
+use objc2_quartz_core::{CALayer, CAMetalDrawable, CAMetalLayer};
 use parking_lot::Mutex;
 
 #[cfg(feature = "bench-support")]
 use std::collections::VecDeque;
-use std::{cell::Cell, mem, mem::MaybeUninit, ops::Range, ptr, slice, sync::Arc};
+use std::{borrow::Cow, cell::Cell, mem, mem::MaybeUninit, ops::Range, ptr, slice, sync::Arc};
 
 #[cfg(not(feature = "runtime_shaders"))]
 const SHADERS_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders.metallib"));
@@ -117,7 +120,270 @@ impl InstanceBufferPool {
     }
 }
 
+/// Sprite atlas bridging either the zero-Metal CPU atlas or the Metal GPU texture atlas.
+pub enum AppleAtlas {
+    Software(Arc<CpuAtlas>),
+    Metal(Arc<MetalAtlas>),
+}
+
+impl PlatformAtlas for AppleAtlas {
+    fn get_or_insert_with<'a>(
+        &self,
+        key: AtlasKey,
+        build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
+    ) -> Result<Option<AtlasTile>> {
+        match self {
+            Self::Software(atlas) => atlas.get_or_insert_with(key, build),
+            Self::Metal(atlas) => atlas.get_or_insert_with(key, build),
+        }
+    }
+
+    fn remove(&self, key: &AtlasKey) {
+        match self {
+            Self::Software(atlas) => atlas.remove(key),
+            Self::Metal(atlas) => atlas.remove(key),
+        }
+    }
+
+    fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
+        match self {
+            Self::Software(atlas) => atlas.remove_where(predicate),
+            Self::Metal(atlas) => atlas.remove_where(predicate),
+        }
+    }
+
+    fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
+        match self {
+            Self::Software(atlas) => atlas.texture_bytes(texture_id),
+            Self::Metal(atlas) => atlas.texture_bytes(texture_id),
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    fn contains(&self, key: &AtlasKey) -> bool {
+        match self {
+            Self::Software(atlas) => atlas.contains(key),
+            Self::Metal(atlas) => atlas.contains(key),
+        }
+    }
+}
+
+enum RendererBackend {
+    Software(Box<SoftwareRenderer>),
+    Metal(Box<MetalRendererBackend>),
+}
+
+/// Unified Apple scene renderer defaulting to the zero-Metal 2D `IOSurface` software backend on
+/// macOS while retaining full `GPUI_MACOS_RENDERER=metal` hardware fallback.
 pub struct MetalRenderer {
+    backend: RendererBackend,
+    atlas: Arc<AppleAtlas>,
+}
+
+impl MetalRenderer {
+    /// Creates a new window renderer using the selected backend (`software` default on macOS,
+    /// `metal` when opted in via `GPUI_MACOS_RENDERER=metal` or on iOS).
+    pub fn new(
+        instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
+        transparent: bool,
+        use_display_p3: bool,
+    ) -> Result<Self> {
+        match selected_apple_renderer_mode() {
+            AppleRendererMode::Software => Self::new_software(transparent, use_display_p3),
+            AppleRendererMode::Metal => {
+                Self::new_metal(instance_buffer_pool, transparent, use_display_p3)
+            }
+        }
+    }
+
+    /// Creates a zero-Metal 2D `IOSurface` software renderer explicitly.
+    pub fn new_software(transparent: bool, use_display_p3: bool) -> Result<Self> {
+        let software = SoftwareRenderer::new(transparent, use_display_p3)?;
+        #[expect(
+            clippy::arc_with_non_send_sync,
+            reason = "PlatformWindow::sprite_atlas requires Arc, not Send or Sync"
+        )]
+        let atlas = Arc::new(AppleAtlas::Software(Arc::clone(software.sprite_atlas())));
+        Ok(Self {
+            backend: RendererBackend::Software(Box::new(software)),
+            atlas,
+        })
+    }
+
+    /// Creates a hardware Metal renderer explicitly.
+    pub fn new_metal(
+        instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
+        transparent: bool,
+        use_display_p3: bool,
+    ) -> Result<Self> {
+        let metal = MetalRendererBackend::new(instance_buffer_pool, transparent, use_display_p3)?;
+        #[expect(
+            clippy::arc_with_non_send_sync,
+            reason = "PlatformWindow::sprite_atlas requires Arc, not Send or Sync"
+        )]
+        let atlas = Arc::new(AppleAtlas::Metal(Arc::clone(metal.sprite_atlas())));
+        Ok(Self {
+            backend: RendererBackend::Metal(Box::new(metal)),
+            atlas,
+        })
+    }
+
+    /// Creates a renderer bound to an existing platform-owned `CAMetalLayer` (used on iOS).
+    pub fn from_layer(
+        instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
+        layer: &CAMetalLayer,
+        transparent: bool,
+    ) -> Result<Self> {
+        let metal = MetalRendererBackend::from_layer(instance_buffer_pool, layer, transparent)?;
+        #[expect(
+            clippy::arc_with_non_send_sync,
+            reason = "PlatformWindow::sprite_atlas requires Arc, not Send or Sync"
+        )]
+        let atlas = Arc::new(AppleAtlas::Metal(Arc::clone(metal.sprite_atlas())));
+        Ok(Self {
+            backend: RendererBackend::Metal(Box::new(metal)),
+            atlas,
+        })
+    }
+
+    #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+    pub fn new_headless(instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>) -> Result<Self> {
+        let metal = MetalRendererBackend::new_headless(instance_buffer_pool)?;
+        #[expect(
+            clippy::arc_with_non_send_sync,
+            reason = "PlatformWindow::sprite_atlas requires Arc, not Send or Sync"
+        )]
+        let atlas = Arc::new(AppleAtlas::Metal(Arc::clone(metal.sprite_atlas())));
+        Ok(Self {
+            backend: RendererBackend::Metal(Box::new(metal)),
+            atlas,
+        })
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        match &self.backend {
+            RendererBackend::Software(_) => "software-iosurface",
+            RendererBackend::Metal(_) => "metal",
+        }
+    }
+
+    pub fn layer(&self) -> Option<&CAMetalLayer> {
+        match &self.backend {
+            RendererBackend::Software(_) => None,
+            RendererBackend::Metal(metal) => metal.layer(),
+        }
+    }
+
+    pub fn layer_ptr(&self) -> *mut CALayer {
+        match &self.backend {
+            RendererBackend::Software(software) => software.layer_ptr(),
+            RendererBackend::Metal(metal) => metal
+                .layer()
+                .map(|layer| {
+                    let calayer: &CALayer = layer;
+                    (calayer as *const CALayer).cast_mut()
+                })
+                .unwrap_or(ptr::null_mut()),
+        }
+    }
+
+    pub fn layer_metrics(&self) -> Option<([f64; 2], f64)> {
+        match &self.backend {
+            RendererBackend::Software(software) => Some(software.layer_metrics()),
+            RendererBackend::Metal(metal) => metal.layer().map(|layer| {
+                let drawable_size = layer.drawableSize();
+                (
+                    [drawable_size.width, drawable_size.height],
+                    layer.contentsScale(),
+                )
+            }),
+        }
+    }
+
+    pub fn sprite_atlas(&self) -> &Arc<AppleAtlas> {
+        &self.atlas
+    }
+
+    pub fn presents_with_transaction(&self) -> bool {
+        match &self.backend {
+            RendererBackend::Software(software) => software.presents_with_transaction(),
+            RendererBackend::Metal(metal) => metal.presents_with_transaction(),
+        }
+    }
+
+    pub fn set_presents_with_transaction(&mut self, presents_with_transaction: bool) {
+        match &mut self.backend {
+            RendererBackend::Software(software) => {
+                software.set_presents_with_transaction(presents_with_transaction);
+            }
+            RendererBackend::Metal(metal) => {
+                metal.set_presents_with_transaction(presents_with_transaction);
+            }
+        }
+    }
+
+    pub fn update_drawable_size(&mut self, size: Size<DevicePixels>) {
+        match &mut self.backend {
+            RendererBackend::Software(software) => software.update_drawable_size(size),
+            RendererBackend::Metal(metal) => metal.update_drawable_size(size),
+        }
+    }
+
+    pub fn update_transparency(&mut self, transparent: bool) {
+        match &mut self.backend {
+            RendererBackend::Software(software) => software.update_transparency(transparent),
+            RendererBackend::Metal(metal) => metal.update_transparency(transparent),
+        }
+    }
+
+    /// Notifies the renderer of window occlusion state transitions. Returns `true` when the
+    /// displayed surface was reclaimed by the OS while hidden and should be redrawn.
+    pub fn set_occluded(&mut self, occluded: bool) -> bool {
+        match &mut self.backend {
+            RendererBackend::Software(software) => software.set_occluded(occluded),
+            RendererBackend::Metal(_) => false,
+        }
+    }
+
+    pub fn destroy(&mut self) {
+        match &mut self.backend {
+            RendererBackend::Software(software) => software.destroy(),
+            RendererBackend::Metal(metal) => metal.destroy(),
+        }
+    }
+
+    pub fn draw(&mut self, scene: &Scene) {
+        match &mut self.backend {
+            RendererBackend::Software(software) => software.draw(scene),
+            RendererBackend::Metal(metal) => metal.draw(scene),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn render_to_image(&mut self, scene: &Scene) -> Result<RgbaImage> {
+        match &mut self.backend {
+            RendererBackend::Software(software) => software.render_to_image(scene),
+            RendererBackend::Metal(metal) => metal.render_to_image(scene),
+        }
+    }
+
+    #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+    pub fn render_scene_to_image(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+    ) -> Result<RgbaImage> {
+        match &mut self.backend {
+            RendererBackend::Software(software) => {
+                software.update_drawable_size(size);
+                software.render_to_image(scene)
+            }
+            RendererBackend::Metal(metal) => metal.render_scene_to_image(scene, size),
+        }
+    }
+}
+
+struct MetalRendererBackend {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     layer: Option<Retained<CAMetalLayer>>,
     is_apple_gpu: bool,
@@ -149,7 +415,7 @@ pub struct MetalRenderer {
     headless_render_target: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
 }
 
-impl MetalRenderer {
+impl MetalRendererBackend {
     /// Creates a new MetalRenderer with a CAMetalLayer for window-based rendering.
     pub fn new(
         instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
@@ -1646,7 +1912,7 @@ pub struct SurfaceBounds {
 
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 pub struct MetalHeadlessRenderer {
-    renderer: MetalRenderer,
+    renderer: MetalRendererBackend,
     /// Frames submitted by `render_scene` whose GPU time hasn't been read yet,
     /// in submission order.
     #[cfg(feature = "bench-support")]
@@ -1691,7 +1957,7 @@ impl MetalHeadlessRenderer {
 impl MetalHeadlessRenderer {
     pub fn new() -> Result<Self> {
         let instance_buffer_pool = Arc::new(Mutex::new(InstanceBufferPool::default()));
-        let renderer = MetalRenderer::new_headless(instance_buffer_pool)?;
+        let renderer = MetalRendererBackend::new_headless(instance_buffer_pool)?;
         Ok(Self {
             renderer,
             #[cfg(feature = "bench-support")]
@@ -1846,7 +2112,7 @@ mod tests {
         scene.finish();
 
         let mut renderer =
-            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))
+            MetalRendererBackend::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))
                 .unwrap();
         let image = renderer
             .render_scene_to_image(&scene, size(DevicePixels(16), DevicePixels(16)))
@@ -1893,5 +2159,42 @@ mod tests {
         command_buffer.waitUntilCompleted();
         assert_eq!(command_buffer.status(), MTLCommandBufferStatus::Completed);
         assert_eq!(read_texture_to_image(&target_texture).unwrap(), image);
+    }
+
+    #[test]
+    fn software_renderer_renders_quad_and_manages_iosurface_lifecycle() -> Result<()> {
+        let mut renderer = MetalRenderer::new_software(true, false)?;
+        assert_eq!(renderer.backend_name(), "software-iosurface");
+        assert!(renderer.layer().is_none());
+        assert!(!renderer.layer_ptr().is_null());
+
+        let drawable = size(DevicePixels(64), DevicePixels(48));
+        renderer.update_drawable_size(drawable);
+        let bounds = Bounds {
+            origin: Point::default(),
+            size: size(ScaledPixels(64.0), ScaledPixels(48.0)),
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(gpui::Quad {
+            bounds: Bounds {
+                origin: gpui::point(ScaledPixels(8.0), ScaledPixels(8.0)),
+                size: size(ScaledPixels(24.0), ScaledPixels(24.0)),
+            },
+            content_mask: ContentMask { bounds },
+            background: gpui::red().into(),
+            ..Default::default()
+        });
+        scene.finish();
+
+        renderer.draw(&scene);
+        let image = renderer.render_to_image(&scene)?;
+        assert_eq!(image.dimensions(), (64, 48));
+        assert_eq!(image.get_pixel(0, 0).0, [0, 0, 0, 0]);
+        assert_eq!(image.get_pixel(16, 16).0, [255, 0, 0, 255]);
+
+        let _ = renderer.set_occluded(true);
+        let _ = renderer.set_occluded(false);
+        renderer.destroy();
+        Ok(())
     }
 }

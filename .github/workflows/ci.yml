@@ -1,4 +1,4 @@
-name: Linux Patch Verification
+name: Patch Verification
 
 on:
   push:
@@ -19,9 +19,25 @@ jobs:
             libxkbcommon-dev libxkbcommon-x11-dev \
             libwayland-dev libxcb1-dev libxcb-render0-dev \
             libxcb-shape0-dev libxcb-xfixes0-dev libasound2-dev
+      - name: Test shared gpui-pre-swrast rasterizer suite
+        run: cargo test -p gpui-pre-swrast --features test-support
       - name: Check gpui-pre-wgpu
         run: cargo check -p gpui-pre-wgpu
       - name: Check gpui-pre-linux (wayland + x11)
         run: cargo check -p gpui-pre-linux --features "wayland,x11"
-      - name: Test gpui-pre-linux unit and rasterizer suite
+      - name: Test gpui-pre-linux unit suite
         run: cargo test -p gpui-pre-linux --features "wayland,x11,test-support" --lib
+
+  verify-macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test shared gpui-pre-swrast rasterizer suite
+        run: cargo test -p gpui-pre-swrast --features test-support
+      - name: Check gpui-pre-apple and gpui-pre-macos
+        run: |
+          cargo check -p gpui-pre-apple --features "font-kit,test-support"
+          cargo check -p gpui-pre-macos --features "font-kit,test-support"
+      - name: Test gpui-pre-apple software and Metal renderer suite
+        run: cargo test -p gpui-pre-apple --features "font-kit,test-support" --lib

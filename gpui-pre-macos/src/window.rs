@@ -1287,6 +1287,7 @@ impl MacWindow {
             let native_view: *mut AnyObject = msg_send![native_view, autorelease];
             let _: () = msg_send![content_view, addSubview: native_view];
             let _: Bool = msg_send![native_window, makeFirstResponder: native_view];
+            update_window_scale_factor(&window.0);
 
             let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
             let main_window: *mut AnyObject = msg_send![app, mainWindow];
@@ -2321,11 +2322,10 @@ impl PlatformWindow for MacWindow {
         let window = state.native_window();
         let screen: *mut AnyObject = unsafe { msg_send![state.native_window, screen] };
         let frame = window.frame();
-        let layer = state.renderer.layer().map(|layer| {
-            let drawable_size = layer.drawableSize();
+        let layer = state.renderer.layer_metrics().map(|(drawable_size, contents_scale)| {
             serde_json::json!({
-                "drawable_size": [drawable_size.width, drawable_size.height],
-                "contents_scale": layer.contentsScale(),
+                "drawable_size": drawable_size,
+                "contents_scale": contents_scale,
             })
         });
         serde_json::json!({
@@ -2359,6 +2359,7 @@ impl PlatformWindow for MacWindow {
                 }),
             },
             "renderer": {
+                "backend": state.renderer.backend_name(),
                 "presents_with_transaction": state.renderer.presents_with_transaction(),
                 "layer": layer,
             },
@@ -3339,11 +3340,13 @@ fn report_visibility(window_state: &Rc<Mutex<MacWindowState>>) {
 extern "C" fn window_did_change_occlusion_state(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.lock();
+    let mut redraw_view: Option<*mut AnyObject> = None;
     if lock
         .native_window()
         .occlusionState()
         .contains(NSWindowOcclusionState::Visible)
     {
+        let needs_redraw = lock.renderer.set_occluded(false);
         if let FrameSource::View(frames) = &lock.frame_source {
             let frames = frames.clone();
             let native_view = lock.native_view.cast::<NSView>();
@@ -3354,10 +3357,23 @@ extern "C" fn window_did_change_occlusion_state(this: &AnyObject, _: Sel, _: *mu
         }
         lock.move_traffic_light();
         lock.start_display_link();
+        if needs_redraw {
+            if let FrameSource::View(frames) = &lock.frame_source {
+                frames.wake();
+            }
+            redraw_view = Some(lock.native_view.as_ptr());
+        }
     } else {
         lock.stop_display_link();
+        lock.renderer.set_occluded(true);
     }
     drop(lock);
+    if let Some(view) = redraw_view {
+        // SAFETY: `view` is a live `GPUIView` on the main thread and `lock` has been released.
+        unsafe {
+            let _: () = msg_send![view, setNeedsDisplay: Bool::YES];
+        }
+    }
     // The only visibility source: AppKit posts this for covering, minimizing,
     // hiding, Space switches, and display sleep alike.
     report_visibility(&window_state);

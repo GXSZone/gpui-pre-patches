@@ -1,0 +1,833 @@
+//! Native zero-Metal 2D software renderer for Apple platforms.
+//!
+//! Rasterizes GPUI [`gpui::Scene`] primitives on the CPU directly into BGRA `IOSurface` buffers
+//! and presents them zero-copy via `CALayer.contents`. Idle and occluded surfaces are marked
+//! `kIOSurfacePurgeableVolatile` so macOS immediately excludes them from physical memory
+//! footprint and reclaims them under pressure without loading `MTLDevice` or Apple GPU drivers.
+
+use std::time::Duration;
+
+/// Environment variable selecting the macOS rendering backend (`software` default, `metal` opt-in).
+pub const MACOS_RENDERER_ENV: &str = "GPUI_MACOS_RENDERER";
+
+/// Delay after the last frame before extra non-spare offscreen surfaces become purgeable.
+pub const PURGEABLE_IDLE: Duration = Duration::from_millis(100);
+
+/// Delay after the last frame before the previous spare surface becomes purgeable.
+pub const SPARE_IDLE: Duration = Duration::from_secs(2);
+
+/// Rendering backend selected for Apple windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppleRendererMode {
+    Software,
+    Metal,
+}
+
+/// Parses `GPUI_MACOS_RENDERER` into a concrete [`AppleRendererMode`].
+///
+/// Defaults to [`AppleRendererMode::Software`] on macOS so tray and overlay apps never initialize
+/// Apple Metal drivers unless explicitly requested via `metal` / `gpu` / `hardware`.
+pub fn parse_apple_renderer_mode(raw: Option<&str>) -> AppleRendererMode {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("metal" | "gpu" | "hardware") => AppleRendererMode::Metal,
+        _ => AppleRendererMode::Software,
+    }
+}
+
+/// Resolves the active Apple rendering backend for the current target and environment.
+pub fn selected_apple_renderer_mode() -> AppleRendererMode {
+    if cfg!(target_os = "macos") {
+        parse_apple_renderer_mode(std::env::var(MACOS_RENDERER_ENV).ok().as_deref())
+    } else {
+        AppleRendererMode::Metal
+    }
+}
+
+/// Pure scheduling decision for deciding which `IOSurface` slots can transition to purgeable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SlotReclaimSnapshot {
+    pub is_shown: bool,
+    pub is_spare: bool,
+    pub purgeable: bool,
+    pub in_use: bool,
+}
+
+/// Pure outcome of one idle/occlusion purgeability pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SlotAction {
+    Keep,
+    MarkPurgeable,
+    RetryLater,
+}
+
+/// Computes per-slot purgeability transitions and the next timer delay without OS calls.
+pub(crate) fn evaluate_reclaim_pass(
+    slots: &[SlotReclaimSnapshot],
+    occluded: bool,
+    elapsed_since_draw: Option<Duration>,
+) -> (Vec<SlotAction>, Option<Duration>) {
+    let mut actions = Vec::with_capacity(slots.len());
+    let mut need_retry = false;
+    let mut next_delay: Option<Duration> = None;
+
+    for slot in slots {
+        if slot.purgeable {
+            actions.push(SlotAction::Keep);
+            continue;
+        }
+        if occluded {
+            if slot.in_use {
+                actions.push(SlotAction::RetryLater);
+                need_retry = true;
+            } else {
+                actions.push(SlotAction::MarkPurgeable);
+            }
+            continue;
+        }
+        if slot.is_shown {
+            actions.push(SlotAction::Keep);
+            continue;
+        }
+        let required_wait = if slot.is_spare {
+            SPARE_IDLE
+        } else {
+            PURGEABLE_IDLE
+        };
+        let elapsed = elapsed_since_draw.unwrap_or(required_wait);
+        if elapsed < required_wait {
+            actions.push(SlotAction::Keep);
+            let remaining = required_wait.saturating_sub(elapsed);
+            next_delay = Some(match next_delay {
+                Some(existing) => existing.min(remaining),
+                None => remaining,
+            });
+        } else if slot.in_use {
+            actions.push(SlotAction::RetryLater);
+            need_retry = true;
+        } else {
+            actions.push(SlotAction::MarkPurgeable);
+        }
+    }
+
+    if need_retry {
+        next_delay = Some(match next_delay {
+            Some(existing) => existing.min(PURGEABLE_IDLE),
+            None => PURGEABLE_IDLE,
+        });
+    }
+
+    (actions, next_delay)
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod apple_impl {
+    use std::{
+        ffi::c_void,
+        ptr, slice,
+        sync::{Arc, Weak},
+        time::{Duration, Instant},
+    };
+
+    use anyhow::{Context as _, Result};
+    use dispatch2::{DispatchQueue, DispatchTime};
+    use gpui::{DevicePixels, Scene, Size, size};
+    use gpui_swrast::{CpuAtlas, SceneRasterizer};
+    #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+    use image::RgbaImage;
+    use objc2::{rc::Retained, runtime::AnyObject};
+    use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString};
+    use objc2_core_graphics::{kCGColorSpaceDisplayP3, kCGColorSpaceSRGB};
+    use objc2_io_surface::{
+        IOSurfaceLockOptions, IOSurfacePurgeabilityState, IOSurfaceRef, kIOSurfaceBytesPerElement,
+        kIOSurfaceColorSpace, kIOSurfaceHeight, kIOSurfacePixelFormat, kIOSurfaceWidth,
+    };
+    use objc2_quartz_core::{CALayer, CATransaction};
+    use parking_lot::Mutex;
+
+    use super::{PURGEABLE_IDLE, SlotAction, SlotReclaimSnapshot, evaluate_reclaim_pass};
+
+    /// `kCVPixelFormatType_32BGRA`, matching little-endian premultiplied `0xAARRGGBB`.
+    const PIXEL_FORMAT_BGRA: u32 = u32::from_be_bytes(*b"BGRA");
+    /// Maximum surfaces kept in the pool (displayed + queued + drawing).
+    const MAX_SURFACES: usize = 3;
+    /// Maximum surface dimension per axis to guard against pathological allocations.
+    const MAX_SURFACE_DIM: u32 = 16_384;
+    /// Maximum wait for WindowServer to release an in-use surface before skipping a frame.
+    const SURFACE_WAIT: Duration = Duration::from_millis(4);
+    /// `<mach/kern_return.h>` `KERN_SUCCESS`.
+    const KERN_SUCCESS: i32 = 0;
+
+    struct SendIoSurface(CFRetained<IOSurfaceRef>);
+
+    // SAFETY: `IOSurfaceRef` is a thread-safe Mach/CoreFoundation kernel object; all pool
+    // mutations and presentation calls are serialized under `IoSurfacePool`'s mutex on the main
+    // thread.
+    unsafe impl Send for SendIoSurface {}
+
+    struct IoSurfaceSlot {
+        surface: SendIoSurface,
+        stride_pixels: usize,
+        purgeable: bool,
+    }
+
+    impl IoSurfaceSlot {
+        fn new(width: u32, height: u32, use_display_p3: bool) -> Option<Self> {
+            if width == 0 || height == 0 || width > MAX_SURFACE_DIM || height > MAX_SURFACE_DIM {
+                return None;
+            }
+            let width_num = CFNumber::new_i32(width as i32);
+            let height_num = CFNumber::new_i32(height as i32);
+            let bpe_num = CFNumber::new_i32(4);
+            let format_num = CFNumber::new_i32(PIXEL_FORMAT_BGRA as i32);
+            // SAFETY: Constant `CFString` keys exported by `IOSurface.framework`.
+            let keys: [&CFString; 4] = unsafe {
+                [
+                    kIOSurfaceWidth,
+                    kIOSurfaceHeight,
+                    kIOSurfaceBytesPerElement,
+                    kIOSurfacePixelFormat,
+                ]
+            };
+            let values: [&CFNumber; 4] = [&*width_num, &*height_num, &*bpe_num, &*format_num];
+            let properties = CFDictionary::from_slices(&keys, &values);
+            // SAFETY: All four required IOSurface creation keys are valid CFNumbers and the
+            // dictionary remains alive across `IOSurfaceCreate`.
+            let surface = unsafe { IOSurfaceRef::new(properties.as_opaque()) }?;
+            // Tag the surface color space so wide-gamut displays avoid sRGB oversaturation.
+            // SAFETY: Both the color-space key and value are static framework constants.
+            unsafe {
+                let color_space = if use_display_p3 {
+                    kCGColorSpaceDisplayP3
+                } else {
+                    kCGColorSpaceSRGB
+                };
+                surface.set_value(kIOSurfaceColorSpace, color_space.as_ref());
+            }
+
+            let bytes_per_row = surface.bytes_per_row();
+            let stride_pixels = bytes_per_row / 4;
+            if !bytes_per_row.is_multiple_of(4) || stride_pixels < width as usize {
+                return None;
+            }
+
+            Some(Self {
+                surface: SendIoSurface(surface),
+                stride_pixels,
+                purgeable: false,
+            })
+        }
+
+        fn is_in_use(&self) -> bool {
+            self.surface.0.is_in_use()
+        }
+
+        /// Transitions purgeability and returns `true` if the kernel had discarded the contents
+        /// while volatile.
+        fn set_purgeable(&mut self, purgeable: bool) -> bool {
+            if self.purgeable == purgeable {
+                return false;
+            }
+            let state = if purgeable {
+                IOSurfacePurgeabilityState::PurgeableVolatile
+            } else {
+                IOSurfacePurgeabilityState::PurgeableNonVolatile
+            };
+            let mut old_state = 0u32;
+            // SAFETY: The surface is valid and `old_state` is writable for the duration of the call.
+            unsafe {
+                self.surface.0.set_purgeable(state.0, &mut old_state);
+            }
+            self.purgeable = purgeable;
+            !purgeable && old_state == IOSurfacePurgeabilityState::PurgeableEmpty.0
+        }
+    }
+
+    struct IoSurfacePool {
+        surfaces: Vec<IoSurfaceSlot>,
+        width: u32,
+        height: u32,
+        use_display_p3: bool,
+        shown: Option<usize>,
+        spare: Option<usize>,
+        next: usize,
+        occluded: bool,
+        idle_since: Option<Instant>,
+        reclaim_scheduled: bool,
+    }
+
+    impl IoSurfacePool {
+        fn new(use_display_p3: bool) -> Self {
+            Self {
+                surfaces: Vec::new(),
+                width: 0,
+                height: 0,
+                use_display_p3,
+                shown: None,
+                spare: None,
+                next: 0,
+                occluded: false,
+                idle_since: None,
+                reclaim_scheduled: false,
+            }
+        }
+
+        fn resize(&mut self, width: u32, height: u32) {
+            if (self.width, self.height) == (width, height) {
+                return;
+            }
+            self.width = width;
+            self.height = height;
+            self.surfaces.clear();
+            self.shown = None;
+            self.spare = None;
+            self.next = 0;
+            self.idle_since = None;
+        }
+
+        fn clear(&mut self) {
+            self.surfaces.clear();
+            self.shown = None;
+            self.spare = None;
+            self.next = 0;
+            self.idle_since = None;
+        }
+
+        fn acquire(&mut self) -> Option<usize> {
+            if self.width == 0 || self.height == 0 {
+                return None;
+            }
+            if self.surfaces.iter().all(IoSurfaceSlot::is_in_use) {
+                if self.surfaces.len() < MAX_SURFACES {
+                    match IoSurfaceSlot::new(self.width, self.height, self.use_display_p3) {
+                        Some(slot) => self.surfaces.push(slot),
+                        None if self.surfaces.is_empty() => return None,
+                        None => self.wait_for_free(),
+                    }
+                } else {
+                    self.wait_for_free();
+                }
+            }
+
+            let count = self.surfaces.len();
+            if count == 0 {
+                return None;
+            }
+            let spare = self
+                .spare
+                .filter(|&k| k < count && !self.surfaces[k].is_in_use());
+            let mut scan = (0..count).map(|offset| (self.next + offset) % count);
+            let index = spare.or_else(|| scan.find(|&k| !self.surfaces[k].is_in_use()))?;
+            self.next = (index + 1) % count;
+            Some(index)
+        }
+
+        fn wait_for_free(&self) {
+            let deadline = Instant::now() + SURFACE_WAIT;
+            while self.surfaces.iter().all(IoSurfaceSlot::is_in_use) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_micros(100));
+            }
+        }
+
+        fn remove_slot(&mut self, index: usize) {
+            if index >= self.surfaces.len() {
+                return;
+            }
+            self.surfaces.remove(index);
+            let remap = |slot: Option<usize>| match slot {
+                Some(k) if k == index => None,
+                Some(k) if k > index => Some(k - 1),
+                other => other,
+            };
+            self.shown = remap(self.shown);
+            self.spare = remap(self.spare);
+            self.next = 0;
+        }
+
+        fn reclaim_pass(&mut self) -> Option<Duration> {
+            if self.surfaces.is_empty() {
+                self.idle_since = None;
+                return None;
+            }
+            let snapshots: Vec<SlotReclaimSnapshot> = self
+                .surfaces
+                .iter()
+                .enumerate()
+                .map(|(k, slot)| SlotReclaimSnapshot {
+                    is_shown: Some(k) == self.shown,
+                    is_spare: Some(k) == self.spare,
+                    purgeable: slot.purgeable,
+                    in_use: slot.is_in_use(),
+                })
+                .collect();
+            let elapsed = self.idle_since.map(|since| since.elapsed());
+            let (actions, next_delay) = evaluate_reclaim_pass(&snapshots, self.occluded, elapsed);
+            for (slot, action) in self.surfaces.iter_mut().zip(actions) {
+                if action == SlotAction::MarkPurgeable {
+                    slot.set_purgeable(true);
+                }
+            }
+            if next_delay.is_none() {
+                self.idle_since = None;
+            }
+            next_delay
+        }
+    }
+
+    fn schedule_idle_reclaim(pool: &Arc<Mutex<IoSurfacePool>>, delay: Duration) {
+        {
+            let mut lock = pool.lock();
+            if lock.reclaim_scheduled {
+                return;
+            }
+            lock.reclaim_scheduled = true;
+        }
+        let weak = Arc::downgrade(pool);
+        let context = Box::into_raw(Box::new(weak)).cast::<c_void>();
+        let nanos = i64::try_from(delay.as_nanos()).unwrap_or(i64::MAX);
+        let when = DispatchTime::NOW.time(nanos);
+        // SAFETY: `context` owns a heap-allocated `Weak<Mutex<IoSurfacePool>>` consumed once by
+        // `reclaim_trampoline` on the main dispatch queue.
+        unsafe {
+            DispatchQueue::exec_after_f(when, DispatchQueue::main(), context, reclaim_trampoline);
+        }
+    }
+
+    extern "C" fn reclaim_trampoline(context: *mut c_void) {
+        // SAFETY: Matches the `Box::into_raw` allocation in `schedule_idle_reclaim`, called once.
+        let weak = unsafe { Box::from_raw(context.cast::<Weak<Mutex<IoSurfacePool>>>()) };
+        let Some(pool) = weak.upgrade() else {
+            return;
+        };
+        let next_delay = {
+            let mut lock = pool.lock();
+            lock.reclaim_scheduled = false;
+            lock.reclaim_pass()
+        };
+        if let Some(delay) = next_delay {
+            schedule_idle_reclaim(&pool, delay);
+        }
+    }
+
+    /// Zero-Metal CPU 2D software renderer backed by a `CALayer` and purgeable `IOSurface` pool.
+    pub(crate) struct SoftwareRenderer {
+        layer: Retained<CALayer>,
+        pool: Arc<Mutex<IoSurfacePool>>,
+        rasterizer: SceneRasterizer,
+        atlas: Arc<CpuAtlas>,
+        opaque: bool,
+        shows_native_views: bool,
+        presents_with_transaction: bool,
+        drawable_size: Size<DevicePixels>,
+    }
+
+    impl SoftwareRenderer {
+        pub(crate) fn new(transparent: bool, use_display_p3: bool) -> Result<Self> {
+            let layer = CALayer::new();
+            layer.setOpaque(!transparent);
+            layer.setNeedsDisplayOnBoundsChange(true);
+            #[cfg(target_os = "macos")]
+            layer.setAutoresizingMask(
+                objc2_quartz_core::CAAutoresizingMask::LayerWidthSizable
+                    | objc2_quartz_core::CAAutoresizingMask::LayerHeightSizable,
+            );
+
+            let mut rasterizer = SceneRasterizer::new();
+            // CoreText already bakes macOS luminance dilation into monochrome glyph alpha masks;
+            // disable Linux-style gamma/contrast LUT curves to match `shaders.metal`.
+            rasterizer.set_apply_font_gamma(false);
+
+            log::info!(
+                "gpui_apple: initialized native 2D IOSurface software renderer (zero Metal, display_p3={use_display_p3})"
+            );
+
+            Ok(Self {
+                layer,
+                pool: Arc::new(Mutex::new(IoSurfacePool::new(use_display_p3))),
+                rasterizer,
+                atlas: Arc::new(CpuAtlas::new()),
+                opaque: !transparent,
+                shows_native_views: false,
+                presents_with_transaction: false,
+                drawable_size: size(DevicePixels(0), DevicePixels(0)),
+            })
+        }
+
+        pub(crate) fn layer_ptr(&self) -> *mut CALayer {
+            Retained::as_ptr(&self.layer).cast_mut()
+        }
+
+        pub(crate) fn layer_metrics(&self) -> ([f64; 2], f64) {
+            let resolved = self.resolved_drawable_size();
+            (
+                [resolved.width.0 as f64, resolved.height.0 as f64],
+                self.layer.contentsScale(),
+            )
+        }
+
+        pub(crate) fn sprite_atlas(&self) -> &Arc<CpuAtlas> {
+            &self.atlas
+        }
+
+        pub(crate) fn presents_with_transaction(&self) -> bool {
+            self.presents_with_transaction
+        }
+
+        pub(crate) fn set_presents_with_transaction(&mut self, presents_with_transaction: bool) {
+            self.presents_with_transaction = presents_with_transaction;
+        }
+
+        pub(crate) fn update_drawable_size(&mut self, new_size: Size<DevicePixels>) {
+            self.drawable_size = new_size;
+            let width = new_size.width.0.max(0) as u32;
+            let height = new_size.height.0.max(0) as u32;
+            self.pool.lock().resize(width, height);
+        }
+
+        pub(crate) fn update_transparency(&mut self, transparent: bool) {
+            self.opaque = !transparent;
+            self.layer
+                .setOpaque(self.opaque && !self.shows_native_views);
+        }
+
+        /// Marks all surfaces purgeable when occluded (window hidden or covered), and returns
+        /// `true` if the displayed surface was discarded by macOS while occluded so the window
+        /// should schedule a redraw upon becoming visible again.
+        pub(crate) fn set_occluded(&mut self, occluded: bool) -> bool {
+            let (lost_shown, next_delay) = {
+                let mut pool = self.pool.lock();
+                pool.occluded = occluded;
+                if occluded {
+                    pool.idle_since = None;
+                    let delay = pool.reclaim_pass();
+                    (false, delay)
+                } else {
+                    let lost = pool
+                        .shown
+                        .and_then(|idx| pool.surfaces.get_mut(idx))
+                        .is_some_and(|slot| slot.set_purgeable(false));
+                    (lost, None)
+                }
+            };
+            if let Some(delay) = next_delay {
+                schedule_idle_reclaim(&self.pool, delay);
+            }
+            lost_shown
+        }
+
+        pub(crate) fn destroy(&mut self) {
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            // SAFETY: Clearing `CALayer.contents` releases WindowServer's reference to any active
+            // `IOSurface`.
+            unsafe {
+                self.layer.setContents(None);
+            }
+            CATransaction::commit();
+            self.pool.lock().clear();
+            self.atlas.clear();
+        }
+
+        fn resolved_drawable_size(&self) -> Size<DevicePixels> {
+            if self.drawable_size.width.0 > 0 && self.drawable_size.height.0 > 0 {
+                return self.drawable_size;
+            }
+            let bounds = self.layer.bounds();
+            let scale = self.layer.contentsScale().max(1.0);
+            size(
+                DevicePixels((bounds.size.width * scale).round().max(0.0) as i32),
+                DevicePixels((bounds.size.height * scale).round().max(0.0) as i32),
+            )
+        }
+
+        pub(crate) fn draw(&mut self, scene: &Scene) {
+            let viewport_size = self.resolved_drawable_size();
+            let width = viewport_size.width.0.max(0) as u32;
+            let height = viewport_size.height.0.max(0) as u32;
+            if width == 0 || height == 0 {
+                return;
+            }
+
+            let shows_native_views = !scene.native_views.is_empty();
+            if shows_native_views != self.shows_native_views {
+                self.shows_native_views = shows_native_views;
+                self.layer.setOpaque(self.opaque && !shows_native_views);
+            }
+            let transparent = !self.opaque || shows_native_views;
+
+            let (surface_ref, stride_pixels, index) = {
+                let mut pool = self.pool.lock();
+                pool.occluded = false;
+                pool.resize(width, height);
+                let Some(index) = pool.acquire() else {
+                    log::warn!("gpui_apple: unable to acquire IOSurface ({width}x{height})");
+                    return;
+                };
+                pool.surfaces[index].set_purgeable(false);
+                let stride_pixels = pool.surfaces[index].stride_pixels;
+                let surface_ref = pool.surfaces[index].surface.0.clone();
+                (surface_ref, stride_pixels, index)
+            };
+
+            // SAFETY: `surface_ref` is retained locally and `seed` may be null.
+            let lock_status =
+                unsafe { surface_ref.lock(IOSurfaceLockOptions::empty(), ptr::null_mut()) };
+            if lock_status != KERN_SUCCESS {
+                log::warn!(
+                    "gpui_apple: IOSurfaceLock failed (kern_return={lock_status}); dropping slot"
+                );
+                self.pool.lock().remove_slot(index);
+                return;
+            }
+
+            let base_ptr = surface_ref.base_address().as_ptr().cast::<u32>();
+            let Some(pixel_len) = stride_pixels.checked_mul(height as usize) else {
+                // SAFETY: Matches the successful `lock` above.
+                unsafe {
+                    surface_ref.unlock(IOSurfaceLockOptions::empty(), ptr::null_mut());
+                }
+                return;
+            };
+            if !base_ptr.is_aligned() {
+                // SAFETY: Matches the successful `lock` above.
+                unsafe {
+                    surface_ref.unlock(IOSurfaceLockOptions::empty(), ptr::null_mut());
+                }
+                log::error!("gpui_apple: IOSurface base address is not u32-aligned");
+                return;
+            }
+
+            // SAFETY: The surface is locked for CPU writes, `base_ptr` is aligned and valid for
+            // `stride_pixels * height` `u32` pixels (`bytes_per_row * height` bytes), and the slice
+            // does not outlive `unlock`.
+            let pixels = unsafe { slice::from_raw_parts_mut(base_ptr, pixel_len) };
+            self.rasterizer.draw_scene_strided(
+                scene,
+                &self.atlas,
+                pixels,
+                viewport_size,
+                stride_pixels,
+                transparent,
+            );
+
+            // SAFETY: Matches the successful `lock` above.
+            unsafe {
+                surface_ref.unlock(IOSurfaceLockOptions::empty(), ptr::null_mut());
+            }
+
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            // Clearing `contents` before re-assigning forces CoreAnimation to commit refreshed
+            // pixel contents even when the same `IOSurface` handle is reused.
+            // SAFETY: `IOSurfaceRef` is toll-free bridged to ObjC `IOSurface`, valid as
+            // `CALayer.contents`, and `surface_ref` stays retained across the call.
+            unsafe {
+                let contents: &AnyObject = &*CFRetained::as_ptr(&surface_ref)
+                    .as_ptr()
+                    .cast::<AnyObject>();
+                self.layer.setContents(None);
+                self.layer.setContents(Some(contents));
+            }
+            CATransaction::commit();
+            if self.presents_with_transaction {
+                CATransaction::flush();
+            }
+
+            {
+                let mut pool = self.pool.lock();
+                if index < pool.surfaces.len() {
+                    pool.spare = pool.shown.filter(|&prev| prev != index);
+                    pool.shown = Some(index);
+                    pool.idle_since = Some(Instant::now());
+                }
+            }
+            schedule_idle_reclaim(&self.pool, PURGEABLE_IDLE);
+        }
+
+        #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+        pub(crate) fn render_to_image(&mut self, scene: &Scene) -> Result<RgbaImage> {
+            let viewport_size = self.drawable_size;
+            if viewport_size.width.0 <= 0 || viewport_size.height.0 <= 0 {
+                anyhow::bail!("Invalid drawable size for render_to_image: {viewport_size:?}");
+            }
+            let width = viewport_size.width.0 as u32;
+            let height = viewport_size.height.0 as u32;
+            let transparent = !self.opaque || !scene.native_views.is_empty();
+            let mut pixels = vec![0u32; (width as usize) * (height as usize)];
+            self.rasterizer
+                .draw_scene(scene, &self.atlas, &mut pixels, viewport_size, transparent);
+
+            let mut rgba = vec![0u8; pixels.len() * 4];
+            for (idx, &argb) in pixels.iter().enumerate() {
+                let a = ((argb >> 24) & 0xFF) as u8;
+                let r = ((argb >> 16) & 0xFF) as u8;
+                let g = ((argb >> 8) & 0xFF) as u8;
+                let b = (argb & 0xFF) as u8;
+                let (ur, ug, ub) = if a == 0 || a == 255 {
+                    (r, g, b)
+                } else {
+                    let a32 = u32::from(a);
+                    (
+                        ((u32::from(r) * 255 + a32 / 2) / a32).min(255) as u8,
+                        ((u32::from(g) * 255 + a32 / 2) / a32).min(255) as u8,
+                        ((u32::from(b) * 255 + a32 / 2) / a32).min(255) as u8,
+                    )
+                };
+                let off = idx * 4;
+                rgba[off] = ur;
+                rgba[off + 1] = ug;
+                rgba[off + 2] = ub;
+                rgba[off + 3] = a;
+            }
+            RgbaImage::from_raw(width, height, rgba)
+                .context("constructing RgbaImage from software framebuffer")
+        }
+    }
+
+    impl Drop for SoftwareRenderer {
+        fn drop(&mut self) {
+            self.destroy();
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub(crate) use apple_impl::SoftwareRenderer;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renderer_mode_parser_defaults_to_software_and_honors_explicit_metal_opt_in() {
+        assert_eq!(parse_apple_renderer_mode(None), AppleRendererMode::Software);
+        assert_eq!(
+            parse_apple_renderer_mode(Some("")),
+            AppleRendererMode::Software
+        );
+        assert_eq!(
+            parse_apple_renderer_mode(Some("software")),
+            AppleRendererMode::Software
+        );
+        assert_eq!(
+            parse_apple_renderer_mode(Some("2d")),
+            AppleRendererMode::Software
+        );
+        assert_eq!(
+            parse_apple_renderer_mode(Some("iosurface")),
+            AppleRendererMode::Software
+        );
+        assert_eq!(
+            parse_apple_renderer_mode(Some("metal")),
+            AppleRendererMode::Metal
+        );
+        assert_eq!(
+            parse_apple_renderer_mode(Some("  GPU  ")),
+            AppleRendererMode::Metal
+        );
+        assert_eq!(
+            parse_apple_renderer_mode(Some("Hardware")),
+            AppleRendererMode::Metal
+        );
+        assert_eq!(
+            parse_apple_renderer_mode(Some("unknown")),
+            AppleRendererMode::Software
+        );
+    }
+
+    #[test]
+    fn idle_reclaim_stages_extra_surface_at_100ms_and_spare_at_2s() {
+        let slots = [
+            SlotReclaimSnapshot {
+                is_shown: true,
+                is_spare: false,
+                purgeable: false,
+                in_use: true,
+            },
+            SlotReclaimSnapshot {
+                is_shown: false,
+                is_spare: true,
+                purgeable: false,
+                in_use: false,
+            },
+            SlotReclaimSnapshot {
+                is_shown: false,
+                is_spare: false,
+                purgeable: false,
+                in_use: false,
+            },
+        ];
+
+        // At 120ms: extra surface becomes purgeable immediately, spare waits for 2s.
+        let (actions, next) =
+            evaluate_reclaim_pass(&slots, false, Some(Duration::from_millis(120)));
+        assert_eq!(
+            actions,
+            vec![
+                SlotAction::Keep,
+                SlotAction::Keep,
+                SlotAction::MarkPurgeable,
+            ]
+        );
+        assert_eq!(next, Some(Duration::from_millis(1880)));
+
+        // At 2.1s: spare also becomes purgeable; only shown stays non-volatile and timer stops.
+        let after_extra = [
+            slots[0],
+            slots[1],
+            SlotReclaimSnapshot {
+                purgeable: true,
+                ..slots[2]
+            },
+        ];
+        let (actions, next) =
+            evaluate_reclaim_pass(&after_extra, false, Some(Duration::from_millis(2100)));
+        assert_eq!(
+            actions,
+            vec![
+                SlotAction::Keep,
+                SlotAction::MarkPurgeable,
+                SlotAction::Keep,
+            ]
+        );
+        assert_eq!(next, None);
+    }
+
+    #[test]
+    fn occluded_window_reclaims_every_free_surface_and_retries_in_use_slot() {
+        let slots = [
+            SlotReclaimSnapshot {
+                is_shown: true,
+                is_spare: false,
+                purgeable: false,
+                in_use: true,
+            },
+            SlotReclaimSnapshot {
+                is_shown: false,
+                is_spare: true,
+                purgeable: false,
+                in_use: false,
+            },
+        ];
+
+        let (actions, next) = evaluate_reclaim_pass(&slots, true, None);
+        assert_eq!(
+            actions,
+            vec![SlotAction::RetryLater, SlotAction::MarkPurgeable]
+        );
+        assert_eq!(next, Some(PURGEABLE_IDLE));
+
+        let released = [
+            SlotReclaimSnapshot {
+                in_use: false,
+                ..slots[0]
+            },
+            SlotReclaimSnapshot {
+                purgeable: true,
+                ..slots[1]
+            },
+        ];
+        let (actions, next) = evaluate_reclaim_pass(&released, true, None);
+        assert_eq!(actions, vec![SlotAction::MarkPurgeable, SlotAction::Keep]);
+        assert_eq!(next, None);
+    }
+}
