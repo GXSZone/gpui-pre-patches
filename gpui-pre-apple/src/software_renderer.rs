@@ -20,6 +20,11 @@ pub const SPARE_IDLE: Duration = Duration::from_millis(200);
 /// its kernel backing object stops contributing to unmapped physical footprint while visible.
 pub const SPARE_DROP_IDLE: Duration = Duration::from_millis(1_000);
 
+/// Minimum quiet interval since the previous frame presentation before a small partial dirty-rect
+/// update (e.g., 500ms text-cursor blink or single-row hover) may update `shown` in place instead
+/// of waking a double-buffered `spare` surface.
+pub const IN_PLACE_PRESENT_COOLDOWN: Duration = Duration::from_millis(80);
+
 /// Rendering backend selected for Apple windows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppleRendererMode {
@@ -87,6 +92,29 @@ pub(crate) fn select_acquire_slot(
     (0..count)
         .map(|offset| (next + offset) % count)
         .find(|&k| !in_use[k])
+}
+
+/// Returns whether a frame may safely reuse the currently displayed `shown` surface in place
+/// without allocating or dirtying a double-buffered `spare` slot.
+///
+/// Always returns `false` during rapid interactive animations (`elapsed < 80ms` while WindowServer
+/// holds the surface) so 60fps scrolling/morphing remains double-buffered and tear-free, while
+/// allowing low-frequency partial updates (such as 500ms cursor blinks) to leave the spare slot
+/// untouched so [`SPARE_DROP_IDLE`] can reclaim it.
+pub(crate) fn can_update_shown_in_place(
+    shown_pixels_valid: bool,
+    shown_in_use: bool,
+    elapsed_since_present: Option<Duration>,
+    is_partial_dirty: bool,
+) -> bool {
+    if !shown_pixels_valid {
+        return false;
+    }
+    if !shown_in_use {
+        return true;
+    }
+    is_partial_dirty
+        && elapsed_since_present.is_some_and(|elapsed| elapsed >= IN_PLACE_PRESENT_COOLDOWN)
 }
 
 /// Computes per-slot purgeability transitions and the next timer delay without OS calls.
@@ -173,10 +201,12 @@ mod apple_impl {
         time::{Duration, Instant},
     };
 
-    use anyhow::{Context as _, Result};
+    #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+    use anyhow::Context as _;
+    use anyhow::Result;
     use dispatch2::{DispatchQueue, DispatchTime};
     use gpui::{DevicePixels, Scene, Size, size};
-    use gpui_swrast::{CpuAtlas, SceneRasterizer};
+    use gpui_swrast::{CpuAtlas, SceneDiff, SceneRasterizer, StridedTarget};
     #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
     use image::RgbaImage;
     use objc2::{rc::Retained, runtime::AnyObject};
@@ -190,7 +220,8 @@ mod apple_impl {
     use parking_lot::Mutex;
 
     use super::{
-        PURGEABLE_IDLE, SlotAction, SlotReclaimSnapshot, evaluate_reclaim_pass, select_acquire_slot,
+        PURGEABLE_IDLE, SlotAction, SlotReclaimSnapshot, can_update_shown_in_place,
+        evaluate_reclaim_pass, select_acquire_slot,
     };
 
     /// `kCVPixelFormatType_32BGRA`, matching little-endian premultiplied `0xAARRGGBB`.
@@ -296,9 +327,11 @@ mod apple_impl {
         use_display_p3: bool,
         shown: Option<usize>,
         spare: Option<usize>,
+        valid_pixel_slot: Option<usize>,
         next: usize,
         occluded: bool,
         idle_since: Option<Instant>,
+        last_present: Option<Instant>,
         reclaim_scheduled: bool,
     }
 
@@ -311,32 +344,39 @@ mod apple_impl {
                 use_display_p3,
                 shown: None,
                 spare: None,
+                valid_pixel_slot: None,
                 next: 0,
                 occluded: false,
                 idle_since: None,
+                last_present: None,
                 reclaim_scheduled: false,
             }
         }
 
-        fn resize(&mut self, width: u32, height: u32) {
+        fn resize(&mut self, width: u32, height: u32) -> bool {
             if (self.width, self.height) == (width, height) {
-                return;
+                return false;
             }
             self.width = width;
             self.height = height;
             self.surfaces.clear();
             self.shown = None;
             self.spare = None;
+            self.valid_pixel_slot = None;
             self.next = 0;
             self.idle_since = None;
+            self.last_present = None;
+            true
         }
 
         fn clear(&mut self) {
             self.surfaces.clear();
             self.shown = None;
             self.spare = None;
+            self.valid_pixel_slot = None;
             self.next = 0;
             self.idle_since = None;
+            self.last_present = None;
         }
 
         fn acquire(&mut self) -> Option<usize> {
@@ -385,6 +425,7 @@ mod apple_impl {
             };
             self.shown = remap(self.shown);
             self.spare = remap(self.spare);
+            self.valid_pixel_slot = remap(self.valid_pixel_slot);
             self.next = 0;
         }
 
@@ -530,7 +571,9 @@ mod apple_impl {
             self.drawable_size = new_size;
             let width = new_size.width.0.max(0) as u32;
             let height = new_size.height.0.max(0) as u32;
-            self.pool.lock().resize(width, height);
+            if self.pool.lock().resize(width, height) {
+                self.rasterizer.reset_frame_cache();
+            }
         }
 
         pub(crate) fn update_transparency(&mut self, transparent: bool) {
@@ -539,32 +582,44 @@ mod apple_impl {
                 .setOpaque(self.opaque && !self.shows_native_views);
         }
 
-        /// Marks all surfaces purgeable when occluded (window hidden or covered), and returns
-        /// `true` if the displayed surface was discarded by macOS while occluded so the window
-        /// should schedule a redraw upon becoming visible again.
+        /// Detaches `CALayer.contents` and drops all `IOSurface` backing buffers immediately when
+        /// occluded (window hidden or covered), returning `true` upon becoming visible again so the
+        /// window immediately paints a fresh frame without keeping hidden surfaces resident.
         pub(crate) fn set_occluded(&mut self, occluded: bool) -> bool {
-            let (lost_shown, next_delay) = {
-                let mut pool = self.pool.lock();
-                pool.occluded = occluded;
-                if occluded {
-                    pool.idle_since = None;
-                    let delay = pool.reclaim_pass();
-                    (false, delay)
-                } else {
-                    let lost = pool
-                        .shown
-                        .and_then(|idx| pool.surfaces.get_mut(idx))
-                        .is_some_and(|slot| slot.set_purgeable(false));
-                    (lost, None)
-                }
-            };
             if occluded {
+                CATransaction::begin();
+                CATransaction::setDisableActions(true);
+                // SAFETY: Clearing `CALayer.contents` immediately releases WindowServer's reference
+                // to the displayed `IOSurface` so its physical pages are reclaimed without waiting.
+                unsafe {
+                    self.layer.setContents(None);
+                }
+                CATransaction::commit();
+                {
+                    let mut pool = self.pool.lock();
+                    pool.occluded = true;
+                    pool.clear();
+                }
+                self.rasterizer.reset_frame_cache();
                 let _ = self
                     .atlas
                     .trim_shared_glyphs(gpui_swrast::OCCLUDED_SHARED_GLYPH_TARGET_BYTES);
+                return false;
             }
-            if let Some(delay) = next_delay {
-                schedule_idle_reclaim(&self.pool, delay);
+
+            let lost_shown = {
+                let mut pool = self.pool.lock();
+                pool.occluded = false;
+                match pool.shown {
+                    Some(idx) => pool
+                        .surfaces
+                        .get_mut(idx)
+                        .is_none_or(|slot| slot.set_purgeable(false)),
+                    None => true,
+                }
+            };
+            if lost_shown {
+                self.rasterizer.reset_frame_cache();
             }
             lost_shown
         }
@@ -579,6 +634,7 @@ mod apple_impl {
             }
             CATransaction::commit();
             self.pool.lock().clear();
+            self.rasterizer.reset_frame_cache();
             self.atlas.clear();
         }
 
@@ -609,18 +665,66 @@ mod apple_impl {
             }
             let transparent = !self.opaque || shows_native_views;
 
-            let (surface_ref, stride_pixels, index) = {
+            let diff = self
+                .rasterizer
+                .plan_scene_diff(scene, &self.atlas, viewport_size, transparent);
+
+            let (surface_ref, stride_pixels, index, effective_dirty) = {
                 let mut pool = self.pool.lock();
                 pool.occluded = false;
-                pool.resize(width, height);
-                let Some(index) = pool.acquire() else {
-                    log::warn!("gpui_apple: unable to acquire IOSurface ({width}x{height})");
+                if pool.resize(width, height) {
+                    self.rasterizer.reset_frame_cache();
+                }
+
+                let shown_valid = pool.shown.is_some()
+                    && pool.valid_pixel_slot == pool.shown
+                    && pool
+                        .shown
+                        .and_then(|idx| pool.surfaces.get(idx))
+                        .is_some_and(|slot| !slot.purgeable);
+
+                if diff == SceneDiff::Unchanged && shown_valid {
                     return;
+                }
+
+                let elapsed_since_present = pool.last_present.map(|t| t.elapsed());
+                let partial_rect = match diff {
+                    SceneDiff::Partial(rect) => Some(rect),
+                    SceneDiff::Unchanged | SceneDiff::Full => None,
                 };
-                pool.surfaces[index].set_purgeable(false);
+
+                let reuse_shown = pool.shown.filter(|&shown_idx| {
+                    let shown_in_use = pool
+                        .surfaces
+                        .get(shown_idx)
+                        .is_some_and(IoSurfaceSlot::is_in_use);
+                    can_update_shown_in_place(
+                        shown_valid,
+                        shown_in_use,
+                        elapsed_since_present,
+                        partial_rect.is_some(),
+                    )
+                });
+
+                let (index, used_in_place_shown) = if let Some(shown_idx) = reuse_shown {
+                    (shown_idx, true)
+                } else {
+                    let Some(acquired) = pool.acquire() else {
+                        log::warn!("gpui_apple: unable to acquire IOSurface ({width}x{height})");
+                        return;
+                    };
+                    (acquired, false)
+                };
+
+                let discarded = pool.surfaces[index].set_purgeable(false);
+                let effective_dirty = if used_in_place_shown && !discarded {
+                    partial_rect
+                } else {
+                    None
+                };
                 let stride_pixels = pool.surfaces[index].stride_pixels;
                 let surface_ref = pool.surfaces[index].surface.0.clone();
-                (surface_ref, stride_pixels, index)
+                (surface_ref, stride_pixels, index, effective_dirty)
             };
 
             // SAFETY: `surface_ref` is retained locally and `seed` may be null.
@@ -631,6 +735,7 @@ mod apple_impl {
                     "gpui_apple: IOSurfaceLock failed (kern_return={lock_status}); dropping slot"
                 );
                 self.pool.lock().remove_slot(index);
+                self.rasterizer.reset_frame_cache();
                 return;
             }
 
@@ -655,14 +760,28 @@ mod apple_impl {
             // `stride_pixels * height` `u32` pixels (`bytes_per_row * height` bytes), and the slice
             // does not outlive `unlock`.
             let pixels = unsafe { slice::from_raw_parts_mut(base_ptr, pixel_len) };
-            self.rasterizer.draw_scene_strided(
-                scene,
-                &self.atlas,
-                pixels,
-                viewport_size,
-                stride_pixels,
-                transparent,
-            );
+            if let Some(dirty) = effective_dirty {
+                self.rasterizer.draw_scene_strided_in_rect(
+                    scene,
+                    &self.atlas,
+                    StridedTarget {
+                        pixels,
+                        size: viewport_size,
+                        stride_pixels,
+                    },
+                    transparent,
+                    dirty,
+                );
+            } else {
+                self.rasterizer.draw_scene_strided(
+                    scene,
+                    &self.atlas,
+                    pixels,
+                    viewport_size,
+                    stride_pixels,
+                    transparent,
+                );
+            }
 
             // SAFETY: Matches the successful `lock` above.
             unsafe {
@@ -687,15 +806,19 @@ mod apple_impl {
                 CATransaction::flush();
             }
 
+            self.rasterizer.commit_planned_frame();
             {
                 let mut pool = self.pool.lock();
                 if index < pool.surfaces.len() {
+                    let now = Instant::now();
+                    pool.last_present = Some(now);
+                    pool.valid_pixel_slot = Some(index);
                     if pool.shown != Some(index) {
                         pool.spare = pool.shown;
                         pool.shown = Some(index);
-                        pool.idle_since = Some(Instant::now());
+                        pool.idle_since = Some(now);
                     } else if pool.idle_since.is_none() && pool.surfaces.len() > 1 {
-                        pool.idle_since = Some(Instant::now());
+                        pool.idle_since = Some(now);
                     }
                 }
             }
@@ -919,5 +1042,45 @@ mod tests {
             select_acquire_slot(Some(0), Some(1), 0, &[true, true]),
             None
         );
+    }
+
+    #[test]
+    fn in_place_shown_update_allows_low_frequency_partial_and_keeps_60fps_double_buffered() {
+        // Invalid shown pixels -> must never update in place.
+        assert!(!can_update_shown_in_place(
+            false,
+            false,
+            Some(Duration::from_millis(500)),
+            true
+        ));
+        // Rapid 60fps animation (~16ms) with WindowServer holding shown -> use spare (double-buffer).
+        assert!(!can_update_shown_in_place(
+            true,
+            true,
+            Some(Duration::from_millis(16)),
+            true
+        ));
+        // Full redraw while WindowServer holds shown -> stay double-buffered even after cooldown.
+        assert!(!can_update_shown_in_place(
+            true,
+            true,
+            Some(Duration::from_millis(500)),
+            false
+        ));
+        // 500ms cursor blink / low-frequency partial update after 80ms cooldown -> reuse shown
+        // in place so spare stays idle and gets dropped at SPARE_DROP_IDLE.
+        assert!(can_update_shown_in_place(
+            true,
+            true,
+            Some(Duration::from_millis(500)),
+            true
+        ));
+        // Already released by WindowServer -> always safe to reuse shown in place.
+        assert!(can_update_shown_in_place(
+            true,
+            false,
+            Some(Duration::from_millis(10)),
+            false
+        ));
     }
 }

@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Result, ensure};
 use gpui::{
@@ -15,8 +16,8 @@ use parking_lot::{Mutex, RwLock, RwLockReadGuard};
 pub const DEFAULT_SHARED_GLYPH_MAX_BYTES: usize = 3 * 1024 * 1024;
 /// Target watermark after an LRU eviction pass to avoid per-glyph thrashing (`2 MiB`).
 pub const DEFAULT_SHARED_GLYPH_TARGET_BYTES: usize = 2 * 1024 * 1024;
-/// Tighter glyph/emoji budget enforced when a window becomes hidden or occluded (`512 KiB`).
-pub const OCCLUDED_SHARED_GLYPH_TARGET_BYTES: usize = 512 * 1024;
+/// Tighter glyph/emoji budget enforced when a window becomes hidden or occluded (`256 KiB`).
+pub const OCCLUDED_SHARED_GLYPH_TARGET_BYTES: usize = 256 * 1024;
 
 /// Pixel payload stored for a single tile in the CPU sprite atlas.
 pub struct CpuTileData {
@@ -290,6 +291,7 @@ pub struct CpuAtlas {
     glyph_lru: Mutex<SharedGlyphLru>,
     max_shared_glyph_bytes: usize,
     target_shared_glyph_bytes: usize,
+    eviction_generation: AtomicU64,
 }
 
 impl Default for CpuAtlas {
@@ -316,7 +318,15 @@ impl CpuAtlas {
             glyph_lru: Mutex::new(SharedGlyphLru::default()),
             max_shared_glyph_bytes: clamped_max,
             target_shared_glyph_bytes: clamped_target,
+            eviction_generation: AtomicU64::new(0),
         }
+    }
+
+    /// Monotonically incremented whenever tiles are removed or cleared so frame caches can detect
+    /// potential `TileId` reuse or texture eviction.
+    #[inline]
+    pub fn eviction_generation(&self) -> u64 {
+        self.eviction_generation.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -346,6 +356,7 @@ impl CpuAtlas {
             state.remove(&victim);
         }
         state.backend.compact_trailing_empty_slots();
+        self.eviction_generation.fetch_add(1, Ordering::Release);
         let after = state.backend.total_shared_bytes();
         before.saturating_sub(after)
     }
@@ -356,6 +367,7 @@ impl CpuAtlas {
         guard.remove_where(&mut |_: &AtlasKey| true);
         guard.backend.shrink_if_empty();
         self.glyph_lru.lock().clear();
+        self.eviction_generation.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -380,10 +392,13 @@ impl PlatformAtlas for CpuAtlas {
                 let victims =
                     lru.collect_victims(total_shared, self.target_shared_glyph_bytes, Some(&key));
                 drop(lru);
-                for victim in victims {
-                    state.remove(&victim);
+                if !victims.is_empty() {
+                    for victim in victims {
+                        state.remove(&victim);
+                    }
+                    state.backend.compact_trailing_empty_slots();
+                    self.eviction_generation.fetch_add(1, Ordering::Release);
                 }
-                state.backend.compact_trailing_empty_slots();
             }
         }
         Ok(tile)
@@ -396,15 +411,20 @@ impl PlatformAtlas for CpuAtlas {
         if !matches!(key, AtlasKey::Image(_)) {
             self.glyph_lru.lock().remove(key);
         }
+        self.eviction_generation.fetch_add(1, Ordering::Release);
     }
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
         let mut state = self.state.write();
+        let mut removed_any = false;
         let mut removed_keys = Vec::new();
         state.remove_where(&mut |k: &AtlasKey| {
             let drop_it = predicate(k);
-            if drop_it && !matches!(k, AtlasKey::Image(_)) {
-                removed_keys.push(k.clone());
+            if drop_it {
+                removed_any = true;
+                if !matches!(k, AtlasKey::Image(_)) {
+                    removed_keys.push(k.clone());
+                }
             }
             drop_it
         });
@@ -414,6 +434,9 @@ impl PlatformAtlas for CpuAtlas {
             for key in &removed_keys {
                 lru.remove(key);
             }
+        }
+        if removed_any {
+            self.eviction_generation.fetch_add(1, Ordering::Release);
         }
     }
 

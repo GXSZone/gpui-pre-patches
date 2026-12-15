@@ -1192,11 +1192,7 @@ fn has_color_glyphs(db: &cosmic_text::fontdb::Database, id: cosmic_text::fontdb:
 
 /// Expands 1-bpp monochrome glyph masks to 4-bpp BGRA when targeting 4-bpp atlas textures
 /// (either subpixel coverage masks or polychrome emoji tiles falling back to `Source::Outline`).
-fn expand_mask_glyph_bytes(
-    mask: Vec<u8>,
-    subpixel_rendering: bool,
-    is_emoji: bool,
-) -> Vec<u8> {
+fn expand_mask_glyph_bytes(mask: Vec<u8>, subpixel_rendering: bool, is_emoji: bool) -> Vec<u8> {
     if subpixel_rendering {
         mask.iter().flat_map(|&a| [a, a, a, a]).collect()
     } else if is_emoji {

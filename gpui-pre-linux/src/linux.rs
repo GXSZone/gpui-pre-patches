@@ -22,11 +22,11 @@ mod xdg_desktop_portal;
 
 pub use dispatcher::*;
 pub(crate) use display_connection::{Backend, DisplayConnection, select_backend};
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(crate) use gpui_swrast::{CpuAtlas as ShmAtlas, SceneRasterizer};
 pub(crate) use headless::*;
 pub(crate) use keyboard::*;
 pub(crate) use platform::*;
-#[cfg(any(feature = "wayland", feature = "x11"))]
-pub(crate) use gpui_swrast::{CpuAtlas as ShmAtlas, SceneRasterizer};
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(crate) use renderer::use_wgpu_renderer;
 #[cfg(any(feature = "wayland", feature = "x11"))]

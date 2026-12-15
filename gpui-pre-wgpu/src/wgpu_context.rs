@@ -579,11 +579,7 @@ impl WgpuContext {
         Self::sort_adapters(&mut adapters, device_id_filter, compositor_gpu);
 
         // Log all available adapters (in sorted order)
-        log::info!(
-            "Found {} GPU adapter(s) in {}ms:",
-            adapters.len(),
-            enum_ms
-        );
+        log::info!("Found {} GPU adapter(s) in {}ms:", adapters.len(), enum_ms);
         for adapter in &adapters {
             let info = adapter.get_info();
             log::info!(

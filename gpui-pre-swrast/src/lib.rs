@@ -10,4 +10,4 @@ pub use atlas::{
     CpuAtlas, CpuAtlasBackend, CpuTileData, DEFAULT_SHARED_GLYPH_MAX_BYTES,
     DEFAULT_SHARED_GLYPH_TARGET_BYTES, OCCLUDED_SHARED_GLYPH_TARGET_BYTES,
 };
-pub use rasterizer::SceneRasterizer;
+pub use rasterizer::{DirtyRect, SceneDiff, SceneRasterizer, StridedTarget};

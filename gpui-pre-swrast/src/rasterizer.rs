@@ -84,7 +84,67 @@ impl FontGammaConfig {
     }
 }
 
-/// Reusable scratch allocations and font gamma parameters across frames.
+/// Pixel-aligned rectangle describing the modified sub-region of a viewport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirtyRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl DirtyRect {
+    #[inline]
+    pub fn area(self) -> u64 {
+        (self.width.max(0) as u64).saturating_mul(self.height.max(0) as u64)
+    }
+
+    #[inline]
+    fn to_clip_rect(self, viewport: ClipRect) -> Option<ClipRect> {
+        let x0 = self.x.max(viewport.x0);
+        let y0 = self.y.max(viewport.y0);
+        let x1 = self.x.saturating_add(self.width).min(viewport.x1);
+        let y1 = self.y.saturating_add(self.height).min(viewport.y1);
+        (x0 < x1 && y0 < y1).then_some(ClipRect { x0, y0, x1, y1 })
+    }
+}
+
+/// Borrowed pixel destination with explicit row stride in `u32` pixels.
+pub struct StridedTarget<'a> {
+    pub pixels: &'a mut [u32],
+    pub size: Size<DevicePixels>,
+    pub stride_pixels: usize,
+}
+
+/// Difference between the incoming [`Scene`] and the previously committed rasterized frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SceneDiff {
+    /// Incoming scene matches the previously committed frame verbatim; callers may skip rendering.
+    Unchanged,
+    /// Only the bounded sub-rectangle changed; callers reusing the prior pixel buffer may rasterize
+    /// strictly inside this rectangle.
+    Partial(DirtyRect),
+    /// Viewport, transparency, atlas eviction state, or >65% of the viewport changed; perform a
+    /// full redraw.
+    Full,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PrimitiveSig {
+    clip: ClipRect,
+    hash: u64,
+}
+
+struct FrameSignature {
+    width: usize,
+    height: usize,
+    transparent: bool,
+    atlas_eviction_gen: u64,
+    items: Vec<PrimitiveSig>,
+}
+
+/// Reusable scratch allocations, font gamma parameters, and lightweight frame-diff cache across
+/// frames.
 pub struct SceneRasterizer {
     gamma: FontGammaConfig,
     apply_font_gamma: bool,
@@ -92,6 +152,9 @@ pub struct SceneRasterizer {
     path_paints: Vec<PathPaint>,
     path_curves: Vec<PathCurve>,
     path_tiles: Vec<PathTile>,
+    committed_frame: Option<FrameSignature>,
+    planned_frame: Option<FrameSignature>,
+    scratch_items: Vec<PrimitiveSig>,
 }
 
 impl Default for SceneRasterizer {
@@ -109,6 +172,96 @@ impl SceneRasterizer {
             path_paints: Vec::new(),
             path_curves: Vec::new(),
             path_tiles: Vec::new(),
+            committed_frame: None,
+            planned_frame: None,
+            scratch_items: Vec::new(),
+        }
+    }
+
+    /// Invalidates cached frame signatures (e.g., after surface resize, occlusion, or buffer drop).
+    pub fn reset_frame_cache(&mut self) {
+        self.committed_frame = None;
+        self.planned_frame = None;
+    }
+
+    /// Compares `scene` against the previously committed frame before locking a presentation
+    /// surface, returning whether rendering can be skipped, restricted to a dirty rectangle, or
+    /// must redraw the full viewport.
+    pub fn plan_scene_diff(
+        &mut self,
+        scene: &Scene,
+        atlas: &CpuAtlas,
+        size: Size<DevicePixels>,
+        transparent: bool,
+    ) -> SceneDiff {
+        let width = size.width.0.max(0) as usize;
+        let height = size.height.0.max(0) as usize;
+        if width == 0 || height == 0 {
+            self.planned_frame = None;
+            return SceneDiff::Full;
+        }
+
+        let viewport = ClipRect {
+            x0: 0,
+            y0: 0,
+            x1: width as i32,
+            y1: height as i32,
+        };
+        let atlas_eviction_gen = atlas.eviction_generation();
+
+        self.prepare_paths(scene);
+        let mut items = std::mem::take(&mut self.scratch_items);
+        items.clear();
+        collect_scene_signatures(scene, &self.path_paints, &self.path_tiles, &self.path_curves, viewport, &mut items);
+
+        let diff = match self.committed_frame.as_ref() {
+            Some(prev)
+                if prev.width == width
+                    && prev.height == height
+                    && prev.transparent == transparent
+                    && prev.atlas_eviction_gen == atlas_eviction_gen =>
+            {
+                compute_signature_diff(&prev.items, &items, viewport)
+            }
+            _ => SceneDiff::Full,
+        };
+
+        if let Some(old_planned) = self.planned_frame.take() {
+            self.scratch_items = old_planned.items;
+        }
+        self.planned_frame = Some(FrameSignature {
+            width,
+            height,
+            transparent,
+            atlas_eviction_gen,
+            items,
+        });
+        diff
+    }
+
+    /// Promotes the signature built by the most recent [`Self::plan_scene_diff`] call after the
+    /// caller finishes rendering and presenting the frame.
+    pub fn commit_planned_frame(&mut self) {
+        if let Some(planned) = self.planned_frame.take()
+            && let Some(old) = self.committed_frame.replace(planned)
+        {
+            self.scratch_items = old.items;
+        }
+    }
+
+    fn prepare_paths(&mut self, scene: &Scene) {
+        self.path_paints.clear();
+        self.path_curves.clear();
+        self.path_tiles.clear();
+        if !scene.paths.is_empty() {
+            self.path_paints.reserve(scene.paths.len());
+            for path in &scene.paths {
+                path.append_to(
+                    &mut self.path_paints,
+                    &mut self.path_curves,
+                    &mut self.path_tiles,
+                );
+            }
         }
     }
 
@@ -152,6 +305,58 @@ impl SceneRasterizer {
         stride_pixels: usize,
         transparent: bool,
     ) {
+        self.prepare_paths(scene);
+        let width = size.width.0.max(0) as usize;
+        let height = size.height.0.max(0) as usize;
+        let full = DirtyRect {
+            x: 0,
+            y: 0,
+            width: width as i32,
+            height: height as i32,
+        };
+        self.rasterize_prepared_in_rect(
+            scene,
+            atlas,
+            StridedTarget {
+                pixels: target,
+                size,
+                stride_pixels,
+            },
+            transparent,
+            full,
+        );
+    }
+
+    /// Rasterizes `scene` strictly within `dirty` on top of an already-valid `target` pixel buffer,
+    /// leaving pixels outside `dirty` untouched. Callers must ensure `dirty` came from
+    /// [`Self::plan_scene_diff`] against the exact buffer contents currently held in `target`.
+    pub fn draw_scene_strided_in_rect(
+        &mut self,
+        scene: &Scene,
+        atlas: &CpuAtlas,
+        target: StridedTarget<'_>,
+        transparent: bool,
+        dirty: DirtyRect,
+    ) {
+        if !scene.paths.is_empty() && self.path_paints.is_empty() {
+            self.prepare_paths(scene);
+        }
+        self.rasterize_prepared_in_rect(scene, atlas, target, transparent, dirty);
+    }
+
+    fn rasterize_prepared_in_rect(
+        &mut self,
+        scene: &Scene,
+        atlas: &CpuAtlas,
+        target: StridedTarget<'_>,
+        transparent: bool,
+        dirty: DirtyRect,
+    ) {
+        let StridedTarget {
+            pixels: target,
+            size,
+            stride_pixels,
+        } = target;
         let width = size.width.0.max(0) as usize;
         let height = size.height.0.max(0) as usize;
         if width == 0 || height == 0 || stride_pixels < width {
@@ -167,48 +372,39 @@ impl SceneRasterizer {
         if target.len() < required_len {
             return;
         }
+        let full_viewport = ClipRect {
+            x0: 0,
+            y0: 0,
+            x1: width as i32,
+            y1: height as i32,
+        };
+        let Some(clip_viewport) = dirty.to_clip_rect(full_viewport) else {
+            return;
+        };
         let fb = &mut target[..required_len];
         let clear_pixel = if transparent {
             0x0000_0000
         } else {
             0xFF00_0000
         };
-        if stride_pixels == width {
+        let is_full_viewport = clip_viewport == full_viewport;
+        if is_full_viewport && stride_pixels == width {
             fb.fill(clear_pixel);
         } else {
-            for y in 0..height {
-                let row_start = y * stride_pixels;
-                fb[row_start..row_start + width].fill(clear_pixel);
-            }
-        }
-
-        self.path_paints.clear();
-        self.path_curves.clear();
-        self.path_tiles.clear();
-        if !scene.paths.is_empty() {
-            self.path_paints.reserve(scene.paths.len());
-            for path in &scene.paths {
-                path.append_to(
-                    &mut self.path_paints,
-                    &mut self.path_curves,
-                    &mut self.path_tiles,
-                );
+            for y in clip_viewport.y0..clip_viewport.y1 {
+                let row_start = (y as usize) * stride_pixels;
+                fb[row_start + (clip_viewport.x0 as usize)..row_start + (clip_viewport.x1 as usize)]
+                    .fill(clear_pixel);
             }
         }
 
         let atlas_guard = atlas.read_state();
         let atlas_backend = &atlas_guard.backend;
-        let viewport = ClipRect {
-            x0: 0,
-            y0: 0,
-            x1: width as i32,
-            y1: height as i32,
-        };
 
         let mut canvas = Canvas {
             pixels: fb,
             stride: stride_pixels,
-            viewport,
+            viewport: clip_viewport,
         };
 
         let mut path_tile_cursor = 0usize;
@@ -285,21 +481,369 @@ impl SceneRasterizer {
                 PrimitiveBatch::Surfaces(_) => {}
             }
         }
+    }
+}
 
-        if !transparent && scene.native_views.is_empty() {
-            if stride_pixels == width {
-                for px in canvas.pixels.iter_mut() {
-                    *px |= 0xFF00_0000;
-                }
-            } else {
-                for y in 0..height {
-                    let row_start = y * stride_pixels;
-                    for px in &mut canvas.pixels[row_start..row_start + width] {
-                        *px |= 0xFF00_0000;
-                    }
+#[inline]
+fn fnv_mix_u64(hash: &mut u64, v: u64) {
+    *hash ^= v;
+    *hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+}
+
+#[inline]
+fn fnv_mix_f32(hash: &mut u64, v: f32) {
+    fnv_mix_u64(hash, u64::from(v.to_bits()));
+}
+
+#[inline]
+fn fnv_mix_bounds(hash: &mut u64, b: Bounds<ScaledPixels>) {
+    fnv_mix_f32(hash, b.origin.x.0);
+    fnv_mix_f32(hash, b.origin.y.0);
+    fnv_mix_f32(hash, b.size.width.0);
+    fnv_mix_f32(hash, b.size.height.0);
+}
+
+#[inline]
+fn fnv_mix_corners(hash: &mut u64, c: Corners<ScaledPixels>) {
+    fnv_mix_f32(hash, c.top_left.0);
+    fnv_mix_f32(hash, c.top_right.0);
+    fnv_mix_f32(hash, c.bottom_right.0);
+    fnv_mix_f32(hash, c.bottom_left.0);
+}
+
+#[inline]
+fn fnv_mix_hsla(hash: &mut u64, c: Hsla) {
+    fnv_mix_f32(hash, c.h);
+    fnv_mix_f32(hash, c.s);
+    fnv_mix_f32(hash, c.l);
+    fnv_mix_f32(hash, c.a);
+}
+
+#[inline]
+fn fnv_mix_background(hash: &mut u64, bg: &Background) {
+    let raw = decode_background(bg);
+    fnv_mix_u64(hash, u64::from(raw.tag));
+    fnv_mix_u64(hash, u64::from(raw.color_space));
+    fnv_mix_hsla(hash, raw.solid);
+    fnv_mix_f32(hash, raw.gradient_angle_or_pattern_height);
+    for stop in raw.colors {
+        fnv_mix_hsla(hash, stop.color);
+        fnv_mix_f32(hash, stop.percentage);
+    }
+}
+
+#[inline]
+fn fnv_mix_tile(hash: &mut u64, tile: &AtlasTile) {
+    fnv_mix_u64(hash, u64::from(tile.texture_id.index));
+    fnv_mix_u64(hash, tile.texture_id.kind as u64);
+    fnv_mix_u64(hash, u64::from(tile.tile_id.0));
+    fnv_mix_u64(hash, u64::from(tile.padding));
+    fnv_mix_u64(hash, tile.bounds.origin.x.0 as u64);
+    fnv_mix_u64(hash, tile.bounds.origin.y.0 as u64);
+    fnv_mix_u64(hash, tile.bounds.size.width.0 as u64);
+    fnv_mix_u64(hash, tile.bounds.size.height.0 as u64);
+}
+
+#[inline]
+fn fnv_mix_transform(hash: &mut u64, m: &TransformationMatrix) {
+    for row in m.rotation_scale {
+        for v in row {
+            fnv_mix_f32(hash, v);
+        }
+    }
+    for v in m.translation {
+        fnv_mix_f32(hash, v);
+    }
+}
+
+#[inline]
+fn sprite_clip_for_sig(
+    bounds: Bounds<ScaledPixels>,
+    mask: Bounds<ScaledPixels>,
+    transformation: &TransformationMatrix,
+    viewport: ClipRect,
+) -> Option<ClipRect> {
+    if is_identity_transform(transformation) {
+        ClipRect::from_bounds_intersected(bounds, mask, viewport)
+    } else {
+        ClipRect::from_raw_f32(
+            mask.origin.x.0,
+            mask.origin.y.0,
+            mask.origin.x.0 + mask.size.width.0,
+            mask.origin.y.0 + mask.size.height.0,
+            viewport,
+        )
+    }
+}
+
+fn collect_scene_signatures(
+    scene: &Scene,
+    path_paints: &[PathPaint],
+    path_tiles: &[PathTile],
+    path_curves: &[PathCurve],
+    viewport: ClipRect,
+    out: &mut Vec<PrimitiveSig>,
+) {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut path_tile_cursor = 0usize;
+
+    for batch in scene.batches() {
+        match batch {
+            PrimitiveBatch::Shadows(range) => {
+                for shadow in &scene.shadows[range] {
+                    let Some(clip) = ClipRect::from_bounds_intersected(
+                        shadow.bounds,
+                        shadow.content_mask.bounds,
+                        viewport,
+                    ) else {
+                        continue;
+                    };
+                    let mut h = FNV_OFFSET;
+                    fnv_mix_u64(&mut h, 1);
+                    fnv_mix_bounds(&mut h, shadow.bounds);
+                    fnv_mix_bounds(&mut h, shadow.content_mask.bounds);
+                    fnv_mix_corners(&mut h, shadow.corner_radii);
+                    fnv_mix_bounds(&mut h, shadow.shape_bounds);
+                    fnv_mix_corners(&mut h, shadow.shape_corner_radii);
+                    fnv_mix_hsla(&mut h, shadow.color);
+                    fnv_mix_f32(&mut h, shadow.blur_radius.0);
+                    fnv_mix_u64(&mut h, u64::from(shadow.inset.as_bool()));
+                    out.push(PrimitiveSig { clip, hash: h });
                 }
             }
+            PrimitiveBatch::Quads(range) => {
+                for quad in &scene.quads[range] {
+                    let Some(clip) = ClipRect::from_bounds_intersected(
+                        quad.bounds,
+                        quad.content_mask.bounds,
+                        viewport,
+                    ) else {
+                        continue;
+                    };
+                    let mut h = FNV_OFFSET;
+                    fnv_mix_u64(&mut h, 2);
+                    fnv_mix_bounds(&mut h, quad.bounds);
+                    fnv_mix_bounds(&mut h, quad.content_mask.bounds);
+                    fnv_mix_corners(&mut h, quad.corner_radii);
+                    fnv_mix_f32(&mut h, quad.border_widths.top.0);
+                    fnv_mix_f32(&mut h, quad.border_widths.right.0);
+                    fnv_mix_f32(&mut h, quad.border_widths.bottom.0);
+                    fnv_mix_f32(&mut h, quad.border_widths.left.0);
+                    fnv_mix_u64(&mut h, quad.border_style as u64);
+                    fnv_mix_hsla(&mut h, quad.border_color);
+                    fnv_mix_background(&mut h, &quad.background);
+                    out.push(PrimitiveSig { clip, hash: h });
+                }
+            }
+            PrimitiveBatch::Paths(range) => {
+                let tiles_start = path_tile_cursor;
+                let tile_count: usize = scene.paths[range].iter().map(PaintedPath::tile_count).sum();
+                path_tile_cursor += tile_count;
+                for tile in &path_tiles[tiles_start..path_tile_cursor] {
+                    let Some(paint) = path_paints.get(tile.paint as usize) else {
+                        continue;
+                    };
+                    let mask = paint.content_mask.bounds;
+                    let mask_x0 = mask.origin.x.0;
+                    let mask_y0 = mask.origin.y.0;
+                    let mask_x1 = mask_x0 + mask.size.width.0;
+                    let mask_y1 = mask_y0 + mask.size.height.0;
+                    let min_x = tile.top_left.x.clamp(mask_x0, mask_x1);
+                    let min_y = tile.top_left.y.clamp(mask_y0, mask_y1);
+                    let max_x = tile.bottom_right.x.clamp(min_x, mask_x1);
+                    let max_y = tile.bottom_right.y.clamp(min_y, mask_y1);
+                    let Some(clip) = ClipRect::from_raw_f32(min_x, min_y, max_x, max_y, viewport)
+                    else {
+                        continue;
+                    };
+                    let mut h = FNV_OFFSET;
+                    fnv_mix_u64(&mut h, 3);
+                    fnv_mix_f32(&mut h, tile.top_left.x);
+                    fnv_mix_f32(&mut h, tile.top_left.y);
+                    fnv_mix_f32(&mut h, tile.bottom_right.x);
+                    fnv_mix_f32(&mut h, tile.bottom_right.y);
+                    fnv_mix_u64(&mut h, tile.backdrop as i64 as u64);
+                    fnv_mix_u64(&mut h, u64::from(tile.curve_count));
+                    fnv_mix_bounds(&mut h, paint.bounds);
+                    fnv_mix_bounds(&mut h, paint.content_mask.bounds);
+                    fnv_mix_background(&mut h, &paint.color);
+                    fnv_mix_u64(&mut h, u64::from(paint.even_odd.as_bool()));
+                    let curve_start = tile.curve_start as usize;
+                    let curve_end = (curve_start + tile.curve_count as usize).min(path_curves.len());
+                    if curve_start <= curve_end {
+                        for c in &path_curves[curve_start..curve_end] {
+                            fnv_mix_f32(&mut h, c.p0.x);
+                            fnv_mix_f32(&mut h, c.p0.y);
+                            fnv_mix_f32(&mut h, c.p1.x);
+                            fnv_mix_f32(&mut h, c.p1.y);
+                            fnv_mix_f32(&mut h, c.a.x);
+                            fnv_mix_f32(&mut h, c.a.y);
+                            fnv_mix_f32(&mut h, c.b.x);
+                            fnv_mix_f32(&mut h, c.b.y);
+                            fnv_mix_f32(&mut h, c.sign);
+                        }
+                    }
+                    out.push(PrimitiveSig { clip, hash: h });
+                }
+            }
+            PrimitiveBatch::Underlines(range) => {
+                for underline in &scene.underlines[range] {
+                    let Some(clip) = ClipRect::from_bounds_intersected(
+                        underline.bounds,
+                        underline.content_mask.bounds,
+                        viewport,
+                    ) else {
+                        continue;
+                    };
+                    let mut h = FNV_OFFSET;
+                    fnv_mix_u64(&mut h, 4);
+                    fnv_mix_bounds(&mut h, underline.bounds);
+                    fnv_mix_bounds(&mut h, underline.content_mask.bounds);
+                    fnv_mix_hsla(&mut h, underline.color);
+                    fnv_mix_f32(&mut h, underline.thickness.0);
+                    fnv_mix_u64(&mut h, u64::from(underline.wavy.as_bool()));
+                    out.push(PrimitiveSig { clip, hash: h });
+                }
+            }
+            PrimitiveBatch::MonochromeSprites { range, .. } => {
+                for sprite in &scene.monochrome_sprites[range] {
+                    let Some(clip) = sprite_clip_for_sig(
+                        sprite.bounds,
+                        sprite.content_mask.bounds,
+                        &sprite.transformation,
+                        viewport,
+                    ) else {
+                        continue;
+                    };
+                    let mut h = FNV_OFFSET;
+                    fnv_mix_u64(&mut h, 5);
+                    fnv_mix_bounds(&mut h, sprite.bounds);
+                    fnv_mix_bounds(&mut h, sprite.content_mask.bounds);
+                    fnv_mix_tile(&mut h, &sprite.tile);
+                    fnv_mix_hsla(&mut h, sprite.color);
+                    fnv_mix_transform(&mut h, &sprite.transformation);
+                    out.push(PrimitiveSig { clip, hash: h });
+                }
+            }
+            PrimitiveBatch::SubpixelSprites { range, .. } => {
+                for sprite in &scene.subpixel_sprites[range] {
+                    let Some(clip) = sprite_clip_for_sig(
+                        sprite.bounds,
+                        sprite.content_mask.bounds,
+                        &sprite.transformation,
+                        viewport,
+                    ) else {
+                        continue;
+                    };
+                    let mut h = FNV_OFFSET;
+                    fnv_mix_u64(&mut h, 6);
+                    fnv_mix_bounds(&mut h, sprite.bounds);
+                    fnv_mix_bounds(&mut h, sprite.content_mask.bounds);
+                    fnv_mix_tile(&mut h, &sprite.tile);
+                    fnv_mix_hsla(&mut h, sprite.color);
+                    fnv_mix_transform(&mut h, &sprite.transformation);
+                    out.push(PrimitiveSig { clip, hash: h });
+                }
+            }
+            PrimitiveBatch::PolychromeSprites { range, .. } => {
+                for sprite in &scene.polychrome_sprites[range] {
+                    let Some(clip) = ClipRect::from_bounds_intersected(
+                        sprite.bounds,
+                        sprite.content_mask.bounds,
+                        viewport,
+                    ) else {
+                        continue;
+                    };
+                    let mut h = FNV_OFFSET;
+                    fnv_mix_u64(&mut h, 7);
+                    fnv_mix_bounds(&mut h, sprite.bounds);
+                    fnv_mix_bounds(&mut h, sprite.content_mask.bounds);
+                    fnv_mix_tile(&mut h, &sprite.tile);
+                    fnv_mix_corners(&mut h, sprite.corner_radii);
+                    fnv_mix_f32(&mut h, sprite.opacity);
+                    fnv_mix_u64(&mut h, u64::from(sprite.grayscale.as_bool()));
+                    out.push(PrimitiveSig { clip, hash: h });
+                }
+            }
+            PrimitiveBatch::NativeViews(range) => {
+                for native_view in &scene.native_views[range] {
+                    let Some(clip) = ClipRect::from_bounds_intersected(
+                        native_view.bounds,
+                        native_view.content_mask.bounds,
+                        viewport,
+                    ) else {
+                        continue;
+                    };
+                    let mut h = FNV_OFFSET;
+                    fnv_mix_u64(&mut h, 8);
+                    fnv_mix_bounds(&mut h, native_view.bounds);
+                    fnv_mix_bounds(&mut h, native_view.content_mask.bounds);
+                    out.push(PrimitiveSig { clip, hash: h });
+                }
+            }
+            PrimitiveBatch::Surfaces(_) => {}
         }
+    }
+}
+
+fn compute_signature_diff(
+    prev: &[PrimitiveSig],
+    curr: &[PrimitiveSig],
+    viewport: ClipRect,
+) -> SceneDiff {
+    let min_len = prev.len().min(curr.len());
+    let mut prefix = 0usize;
+    while prefix < min_len && prev[prefix] == curr[prefix] {
+        prefix += 1;
+    }
+    if prefix == prev.len() && prefix == curr.len() {
+        return SceneDiff::Unchanged;
+    }
+
+    let max_suffix = min_len - prefix;
+    let mut suffix = 0usize;
+    while suffix < max_suffix
+        && prev[prev.len() - 1 - suffix] == curr[curr.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let mut x0 = i32::MAX;
+    let mut y0 = i32::MAX;
+    let mut x1 = i32::MIN;
+    let mut y1 = i32::MIN;
+    for sig in prev[prefix..prev.len() - suffix]
+        .iter()
+        .chain(&curr[prefix..curr.len() - suffix])
+    {
+        x0 = x0.min(sig.clip.x0);
+        y0 = y0.min(sig.clip.y0);
+        x1 = x1.max(sig.clip.x1);
+        y1 = y1.max(sig.clip.y1);
+    }
+
+    if x0 >= x1 || y0 >= y1 {
+        return SceneDiff::Unchanged;
+    }
+
+    // Expand by 1px on each side to protect subpixel antialiasing fringes.
+    let dx0 = (x0 - 1).max(viewport.x0);
+    let dy0 = (y0 - 1).max(viewport.y0);
+    let dx1 = (x1 + 1).min(viewport.x1);
+    let dy1 = (y1 + 1).min(viewport.y1);
+    let dirty = DirtyRect {
+        x: dx0,
+        y: dy0,
+        width: dx1 - dx0,
+        height: dy1 - dy0,
+    };
+
+    let viewport_area = ((viewport.x1 - viewport.x0).max(0) as u64)
+        .saturating_mul((viewport.y1 - viewport.y0).max(0) as u64);
+    if viewport_area > 0 && dirty.area().saturating_mul(100) >= viewport_area.saturating_mul(65) {
+        SceneDiff::Full
+    } else {
+        SceneDiff::Partial(dirty)
     }
 }
 
@@ -871,7 +1415,112 @@ fn draw_quad(canvas: &mut Canvas<'_>, quad: &Quad) {
         return;
     }
 
-    // General path: solid/dashed borders, gradients, patterns, and mixed corner radii.
+    // Fast path 3: bordered solid-background quad (panels, cards, inputs, pills, buttons).
+    // Strictly mirrors the `is_within_inner_straight && !is_near_rounded_corner` shortcut in
+    // `eval_quad_fragment` so interior spans fill at `slice::fill` speed while borders and corners
+    // retain bit-exact fragment evaluation.
+    if bordered && bg.is_solid() {
+        let border_rgba = hsla_to_rgba(quad.border_color);
+        let solid_premul = pack_premul_rgba_f32(bg.color0, 1.0);
+        let left = quad.bounds.origin.x.0;
+        let top = quad.bounds.origin.y.0;
+        let right = left + quad.bounds.size.width.0;
+        let bottom = top + quad.bounds.size.height.0;
+        let red_l = if quad.border_widths.left.0 == 0.0 {
+            -0.5
+        } else {
+            quad.border_widths.left.0
+        };
+        let red_r = if quad.border_widths.right.0 == 0.0 {
+            -0.5
+        } else {
+            quad.border_widths.right.0
+        };
+        let red_t = if quad.border_widths.top.0 == 0.0 {
+            -0.5
+        } else {
+            quad.border_widths.top.0
+        };
+        let red_b = if quad.border_widths.bottom.0 == 0.0 {
+            -0.5
+        } else {
+            quad.border_widths.bottom.0
+        };
+        let rtl = quad.corner_radii.top_left.0;
+        let rtr = quad.corner_radii.top_right.0;
+        let rbl = quad.corner_radii.bottom_left.0;
+        let rbr = quad.corner_radii.bottom_right.0;
+        // Strict interior vertical bounds where `inner_c_y < -0.5` holds on both halves.
+        let safe_top_py = top + red_t + 0.5;
+        let safe_bot_py = bottom - red_b - 0.5;
+        let straight_x0 = ((left + red_l).ceil() as i32 + 1).max(clip.x0);
+        let straight_x1 = ((right - red_r - 1.0).floor() as i32).min(clip.x1);
+
+        for y in clip.y0..clip.y1 {
+            let py = y as f32 + 0.5;
+            if py > safe_top_py && py < safe_bot_py {
+                let mut left_margin = red_l + 0.5;
+                let mut right_margin = red_r + 0.5;
+                if rounded {
+                    if py < top + rtl {
+                        left_margin = left_margin.max(rtl);
+                    }
+                    if py > bottom - rbl {
+                        left_margin = left_margin.max(rbl);
+                    }
+                    if py < top + rtr {
+                        right_margin = right_margin.max(rtr);
+                    }
+                    if py > bottom - rbr {
+                        right_margin = right_margin.max(rbr);
+                    }
+                }
+                let mid_x0 = if rounded && left_margin > red_l + 0.5 {
+                    ((left + left_margin - 0.5).ceil() as i32 + 1).max(clip.x0)
+                } else {
+                    straight_x0
+                };
+                let mid_x1 = if rounded && right_margin > red_r + 0.5 {
+                    ((right - right_margin - 0.5).floor() as i32).min(clip.x1)
+                } else {
+                    straight_x1
+                };
+                if mid_x0 < mid_x1 {
+                    let row = canvas.row_mut(y, clip.x0, mid_x0);
+                    for (idx, dst) in row.iter_mut().enumerate() {
+                        let px = (clip.x0 + idx as i32) as f32 + 0.5;
+                        let src = eval_quad_fragment(quad, &bg, border_rgba, !rounded, px, py);
+                        if src >> 24 != 0 {
+                            *dst = blend_premul_pixel(*dst, src);
+                        }
+                    }
+                    if solid_premul >> 24 != 0 {
+                        fill_row_premul(canvas.row_mut(y, mid_x0, mid_x1), solid_premul);
+                    }
+                    let row = canvas.row_mut(y, mid_x1, clip.x1);
+                    for (idx, dst) in row.iter_mut().enumerate() {
+                        let px = (mid_x1 + idx as i32) as f32 + 0.5;
+                        let src = eval_quad_fragment(quad, &bg, border_rgba, !rounded, px, py);
+                        if src >> 24 != 0 {
+                            *dst = blend_premul_pixel(*dst, src);
+                        }
+                    }
+                    continue;
+                }
+            }
+            let row = canvas.row_mut(y, clip.x0, clip.x1);
+            for (idx, dst) in row.iter_mut().enumerate() {
+                let px = (clip.x0 + idx as i32) as f32 + 0.5;
+                let src = eval_quad_fragment(quad, &bg, border_rgba, !rounded, px, py);
+                if src >> 24 != 0 {
+                    *dst = blend_premul_pixel(*dst, src);
+                }
+            }
+        }
+        return;
+    }
+
+    // General path: gradients, patterns, and non-solid backgrounds.
     let border_rgba = hsla_to_rgba(quad.border_color);
     for y in clip.y0..clip.y1 {
         let py = y as f32 + 0.5;
@@ -2131,12 +2780,50 @@ fn draw_polychrome_sprite(
         && (ox - ox.round()).abs() < 1e-3
         && (oy - oy.round()).abs() < 1e-3;
 
+    let rtl = sprite.corner_radii.top_left.0;
+    let rtr = sprite.corner_radii.top_right.0;
+    let rbl = sprite.corner_radii.bottom_left.0;
+    let rbr = sprite.corner_radii.bottom_right.0;
+    let right_edge = ox + bw;
+    let bottom_edge = oy + bh;
+    // Returns `[mid_x0, mid_x1)` within `clip` where `quad_sdf <= -0.5` is guaranteed (no corner AA).
+    let interior_x_span = |py: f32| -> (i32, i32) {
+        if !rounded {
+            return (clip.x0, clip.x1);
+        }
+        if py < oy + 0.5 || py > bottom_edge - 0.5 {
+            return (clip.x0, clip.x0);
+        }
+        let mut left_r = 0.0_f32;
+        let mut right_r = 0.0_f32;
+        if py < oy + rtl + 0.5 {
+            left_r = left_r.max(rtl);
+        }
+        if py > bottom_edge - rbl - 0.5 {
+            left_r = left_r.max(rbl);
+        }
+        if py < oy + rtr + 0.5 {
+            right_r = right_r.max(rtr);
+        }
+        if py > bottom_edge - rbr - 0.5 {
+            right_r = right_r.max(rbr);
+        }
+        let mx0 = ((ox + left_r).ceil() as i32).max(clip.x0);
+        let mx1 = ((right_edge - right_r - 1.0).floor() as i32 + 1).min(clip.x1);
+        if mx0 < mx1 {
+            (mx0, mx1)
+        } else {
+            (clip.x0, clip.x0)
+        }
+    };
+
     if is_exact_1_to_1 {
         let base_x = ox.round() as i32;
         let base_y = oy.round() as i32;
         let tx0 = sprite.tile.bounds.origin.x.0;
         let ty0 = sprite.tile.bounds.origin.y.0;
         let stride = tile_data.width as usize * 4;
+        let direct_opaque_fast = !grayscale && opacity >= 1.0;
 
         for y in clip.y0..clip.y1 {
             let ty = ty0 + (y - base_y);
@@ -2145,21 +2832,12 @@ fn draw_polychrome_sprite(
             }
             let py = y as f32 + 0.5;
             let src_row_start = ty as usize * stride;
+            let (mid_x0, mid_x1) = interior_x_span(py);
             let row = canvas.row_mut(y, clip.x0, clip.x1);
             for (idx, dst) in row.iter_mut().enumerate() {
                 let x = clip.x0 + idx as i32;
                 let tx = tx0 + (x - base_x);
                 if tx < 0 || tx >= tile_data.width as i32 {
-                    continue;
-                }
-                let factor = if rounded {
-                    opacity
-                        * (0.5 - quad_sdf(x as f32 + 0.5, py, sprite.bounds, sprite.corner_radii))
-                            .clamp(0.0, 1.0)
-                } else {
-                    opacity
-                };
-                if factor <= 0.0 {
                     continue;
                 }
                 let off = src_row_start + tx as usize * 4;
@@ -2169,6 +2847,26 @@ fn draw_polychrome_sprite(
                     tile_data.pixels[off + 2],
                     tile_data.pixels[off + 3],
                 ];
+                if x >= mid_x0 && x < mid_x1 {
+                    if direct_opaque_fast && bgra[3] == 255 {
+                        *dst = 0xFF00_0000
+                            | (u32::from(bgra[2]) << 16)
+                            | (u32::from(bgra[1]) << 8)
+                            | u32::from(bgra[0]);
+                        continue;
+                    }
+                    let src = pack_polychrome_bgra(bgra, opacity, grayscale);
+                    if src >> 24 != 0 {
+                        *dst = blend_premul_pixel(*dst, src);
+                    }
+                    continue;
+                }
+                let factor = opacity
+                    * (0.5 - quad_sdf(x as f32 + 0.5, py, sprite.bounds, sprite.corner_radii))
+                        .clamp(0.0, 1.0);
+                if factor <= 0.0 {
+                    continue;
+                }
                 let src = pack_polychrome_bgra(bgra, factor, grayscale);
                 if src >> 24 != 0 {
                     *dst = blend_premul_pixel(*dst, src);
@@ -2204,15 +2902,16 @@ fn draw_polychrome_sprite(
         let v_mid = (py - oy) * inv_bh;
         let v0 = (y as f32 - oy) * inv_bh;
         let v1 = ((y + 1) as f32 - oy) * inv_bh;
+        let (mid_x0, mid_x1) = interior_x_span(py);
         let row = canvas.row_mut(y, clip.x0, clip.x1);
         for (idx, dst) in row.iter_mut().enumerate() {
             let x = clip.x0 + idx as i32;
             let px = x as f32 + 0.5;
-            let factor = if rounded {
+            let factor = if x >= mid_x0 && x < mid_x1 {
                 opacity
-                    * (0.5 - quad_sdf(px, py, sprite.bounds, sprite.corner_radii)).clamp(0.0, 1.0)
             } else {
                 opacity
+                    * (0.5 - quad_sdf(px, py, sprite.bounds, sprite.corner_radii)).clamp(0.0, 1.0)
             };
             if factor <= 0.0 {
                 continue;

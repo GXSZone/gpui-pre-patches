@@ -2322,12 +2322,15 @@ impl PlatformWindow for MacWindow {
         let window = state.native_window();
         let screen: *mut AnyObject = unsafe { msg_send![state.native_window, screen] };
         let frame = window.frame();
-        let layer = state.renderer.layer_metrics().map(|(drawable_size, contents_scale)| {
-            serde_json::json!({
-                "drawable_size": drawable_size,
-                "contents_scale": contents_scale,
-            })
-        });
+        let layer = state
+            .renderer
+            .layer_metrics()
+            .map(|(drawable_size, contents_scale)| {
+                serde_json::json!({
+                    "drawable_size": drawable_size,
+                    "contents_scale": contents_scale,
+                })
+            });
         serde_json::json!({
             "window_number": window.windowNumber(),
             "occlusion_state_visible": window
