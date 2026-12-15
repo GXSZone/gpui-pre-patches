@@ -1,13 +1,22 @@
 //! CPU-backed sprite atlas for software rasterization.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 use anyhow::{Result, ensure};
 use gpui::{
     AtlasBackend, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind, AtlasTile, Bounds,
     DevicePixels, PlatformAtlas, Point, Size, TileId,
 };
-use parking_lot::{RwLock, RwLockReadGuard};
+use parking_lot::{Mutex, RwLock, RwLockReadGuard};
+
+/// Default soft ceiling for shared non-image tiles (glyphs, SVGs, and color emojis) before LRU
+/// eviction trims cold entries (`3 MiB`).
+pub const DEFAULT_SHARED_GLYPH_MAX_BYTES: usize = 3 * 1024 * 1024;
+/// Target watermark after an LRU eviction pass to avoid per-glyph thrashing (`2 MiB`).
+pub const DEFAULT_SHARED_GLYPH_TARGET_BYTES: usize = 2 * 1024 * 1024;
+/// Tighter glyph/emoji budget enforced when a window becomes hidden or occluded (`512 KiB`).
+pub const OCCLUDED_SHARED_GLYPH_TARGET_BYTES: usize = 512 * 1024;
 
 /// Pixel payload stored for a single tile in the CPU sprite atlas.
 pub struct CpuTileData {
@@ -36,6 +45,48 @@ impl CpuAtlasBackend {
     #[inline]
     pub fn tile(&self, id: TileId) -> Option<&CpuTileData> {
         self.tiles.get(id.0 as usize)?.as_ref()
+    }
+
+    /// Returns total resident pixel bytes across shared non-image tiles (glyphs, SVGs, emojis).
+    #[inline]
+    pub fn total_shared_bytes(&self) -> usize {
+        self.shared_kind_bytes.iter().copied().sum()
+    }
+
+    pub(crate) fn compact_trailing_empty_slots(&mut self) {
+        let mut popped = false;
+        while matches!(self.tiles.last(), Some(None)) {
+            self.tiles.pop();
+            popped = true;
+        }
+        if popped {
+            let len = self.tiles.len() as u32;
+            self.free_tile_indices.retain(|&idx| idx < len);
+            if self.tiles.capacity() > self.tiles.len().saturating_mul(2).saturating_add(64) {
+                self.tiles.shrink_to_fit();
+                self.free_tile_indices.shrink_to_fit();
+            }
+        }
+        let mut popped_img = false;
+        while matches!(self.image_texture_bytes.last(), Some(&0)) {
+            self.image_texture_bytes.pop();
+            popped_img = true;
+        }
+        if popped_img {
+            let img_len = self.image_texture_bytes.len() as u32;
+            self.free_image_texture_indices
+                .retain(|&idx| idx <= img_len);
+            if self.image_texture_bytes.capacity()
+                > self
+                    .image_texture_bytes
+                    .len()
+                    .saturating_mul(2)
+                    .saturating_add(16)
+            {
+                self.image_texture_bytes.shrink_to_fit();
+                self.free_image_texture_indices.shrink_to_fit();
+            }
+        }
     }
 
     pub(crate) fn shrink_if_empty(&mut self) {
@@ -180,25 +231,131 @@ impl AtlasBackend for CpuAtlasBackend {
     }
 }
 
-/// Thread-safe sprite atlas backed by [`CpuAtlasBackend`].
 #[derive(Default)]
-pub struct CpuAtlas(RwLock<AtlasState<CpuAtlasBackend>>);
+struct SharedGlyphLru {
+    clock: u64,
+    entries: HashMap<AtlasKey, (u64, usize)>,
+}
+
+impl SharedGlyphLru {
+    fn touch(&mut self, key: AtlasKey, byte_len: usize) {
+        self.clock = self.clock.wrapping_add(1);
+        self.entries.insert(key, (self.clock, byte_len));
+    }
+
+    fn remove(&mut self, key: &AtlasKey) {
+        self.entries.remove(key);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+    }
+
+    fn collect_victims(
+        &mut self,
+        current_bytes: usize,
+        target_bytes: usize,
+        protected: Option<&AtlasKey>,
+    ) -> Vec<AtlasKey> {
+        if current_bytes <= target_bytes || self.entries.is_empty() {
+            return Vec::new();
+        }
+        let mut candidates: Vec<(u64, usize, AtlasKey)> = self
+            .entries
+            .iter()
+            .filter(|(k, _)| protected.is_none_or(|p| *k != p))
+            .map(|(k, &(tick, bytes))| (tick, bytes, k.clone()))
+            .collect();
+        candidates.sort_unstable_by_key(|(tick, _, _)| *tick);
+
+        let mut remaining = current_bytes;
+        let mut victims = Vec::new();
+        for (_, bytes, key) in candidates {
+            if remaining <= target_bytes {
+                break;
+            }
+            self.entries.remove(&key);
+            remaining = remaining.saturating_sub(bytes);
+            victims.push(key);
+        }
+        victims
+    }
+}
+
+/// Thread-safe sprite atlas backed by [`CpuAtlasBackend`] with bounded LRU eviction for shared
+/// glyphs, SVGs, and color emojis.
+pub struct CpuAtlas {
+    state: RwLock<AtlasState<CpuAtlasBackend>>,
+    glyph_lru: Mutex<SharedGlyphLru>,
+    max_shared_glyph_bytes: usize,
+    target_shared_glyph_bytes: usize,
+}
+
+impl Default for CpuAtlas {
+    fn default() -> Self {
+        Self::with_shared_glyph_budget(
+            DEFAULT_SHARED_GLYPH_MAX_BYTES,
+            DEFAULT_SHARED_GLYPH_TARGET_BYTES,
+        )
+    }
+}
 
 impl CpuAtlas {
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Creates a [`CpuAtlas`] with explicit soft ceiling and post-eviction target watermarks
+    /// for shared non-image tiles (glyphs, SVGs, and color emojis).
+    pub fn with_shared_glyph_budget(max_bytes: usize, target_bytes: usize) -> Self {
+        let clamped_max = max_bytes.max(1);
+        let clamped_target = target_bytes.min(clamped_max);
+        Self {
+            state: RwLock::new(AtlasState::default()),
+            glyph_lru: Mutex::new(SharedGlyphLru::default()),
+            max_shared_glyph_bytes: clamped_max,
+            target_shared_glyph_bytes: clamped_target,
+        }
+    }
+
     #[inline]
     pub fn read_state(&self) -> RwLockReadGuard<'_, AtlasState<CpuAtlasBackend>> {
-        self.0.read()
+        self.state.read()
+    }
+
+    /// Returns total resident CPU pixel bytes across shared non-image tiles.
+    pub fn shared_glyph_bytes(&self) -> usize {
+        self.state.read().backend.total_shared_bytes()
+    }
+
+    /// Evicts the coldest shared non-image tiles (glyphs, SVGs, color emojis) down to
+    /// `target_bytes` without disturbing standalone `AtlasKey::Image` entries, returning the
+    /// number of bytes reclaimed.
+    pub fn trim_shared_glyphs(&self, target_bytes: usize) -> usize {
+        let mut state = self.state.write();
+        let before = state.backend.total_shared_bytes();
+        if before <= target_bytes {
+            return 0;
+        }
+        let victims = self
+            .glyph_lru
+            .lock()
+            .collect_victims(before, target_bytes, None);
+        for victim in victims {
+            state.remove(&victim);
+        }
+        state.backend.compact_trailing_empty_slots();
+        let after = state.backend.total_shared_bytes();
+        before.saturating_sub(after)
     }
 
     /// Evicts every cached tile and shrinks internal slot buffers to release CPU memory.
     pub fn clear(&self) {
-        let mut guard = self.0.write();
+        let mut guard = self.state.write();
         guard.remove_where(&mut |_: &AtlasKey| true);
         guard.backend.shrink_if_empty();
+        self.glyph_lru.lock().clear();
     }
 }
 
@@ -208,24 +365,65 @@ impl PlatformAtlas for CpuAtlas {
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
-        self.0.write().get_or_insert_with(key, build)
+        let is_image = matches!(key, AtlasKey::Image(_));
+        let mut state = self.state.write();
+        let tile = state.get_or_insert_with(key.clone(), build)?;
+        if !is_image && let Some(ref allocated) = tile {
+            let byte_len = state
+                .backend
+                .tile(allocated.tile_id)
+                .map_or(0, |t| t.pixels.len());
+            let total_shared = state.backend.total_shared_bytes();
+            let mut lru = self.glyph_lru.lock();
+            lru.touch(key.clone(), byte_len);
+            if total_shared > self.max_shared_glyph_bytes {
+                let victims =
+                    lru.collect_victims(total_shared, self.target_shared_glyph_bytes, Some(&key));
+                drop(lru);
+                for victim in victims {
+                    state.remove(&victim);
+                }
+                state.backend.compact_trailing_empty_slots();
+            }
+        }
+        Ok(tile)
     }
 
     fn remove(&self, key: &AtlasKey) {
-        self.0.write().remove(key);
+        let mut state = self.state.write();
+        state.remove(key);
+        state.backend.compact_trailing_empty_slots();
+        if !matches!(key, AtlasKey::Image(_)) {
+            self.glyph_lru.lock().remove(key);
+        }
     }
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
-        self.0.write().remove_where(predicate);
+        let mut state = self.state.write();
+        let mut removed_keys = Vec::new();
+        state.remove_where(&mut |k: &AtlasKey| {
+            let drop_it = predicate(k);
+            if drop_it && !matches!(k, AtlasKey::Image(_)) {
+                removed_keys.push(k.clone());
+            }
+            drop_it
+        });
+        state.backend.compact_trailing_empty_slots();
+        if !removed_keys.is_empty() {
+            let mut lru = self.glyph_lru.lock();
+            for key in &removed_keys {
+                lru.remove(key);
+            }
+        }
     }
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
-        self.0.read().texture_bytes(texture_id)
+        self.state.read().texture_bytes(texture_id)
     }
 
     #[cfg(feature = "test-support")]
     fn contains(&self, key: &AtlasKey) -> bool {
-        self.0.read().contains(key)
+        self.state.read().contains(key)
     }
 }
 
@@ -305,6 +503,59 @@ mod tests {
             .expect("image 3 reuses freed slot");
         assert_eq!(img3.tile_id, img1.tile_id);
         assert_eq!(img3.texture_id, img1.texture_id);
+        Ok(())
+    }
+
+    #[test]
+    fn evicts_coldest_shared_glyphs_above_budget_without_disturbing_images() -> Result<()> {
+        let atlas = CpuAtlas::with_shared_glyph_budget(256, 160);
+        let glyph_size = Size {
+            width: DevicePixels(10),
+            height: DevicePixels(10),
+        };
+        let img_size = Size {
+            width: DevicePixels(16),
+            height: DevicePixels(16),
+        };
+
+        let img = atlas
+            .get_or_insert_with(image_key(99), &mut || {
+                Ok(Some((img_size, Cow::Owned(vec![0xEE; 16 * 16 * 4]))))
+            })?
+            .expect("image allocated");
+
+        // Insert 2 glyphs (200 bytes <= 256 ceiling), touch glyph 1 so glyph 2 becomes coldest.
+        let g1 = atlas
+            .get_or_insert_with(glyph_key(1, false), &mut || {
+                Ok(Some((glyph_size, Cow::Owned(vec![1u8; 100]))))
+            })?
+            .expect("g1");
+        let g2 = atlas
+            .get_or_insert_with(glyph_key(2, false), &mut || {
+                Ok(Some((glyph_size, Cow::Owned(vec![2u8; 100]))))
+            })?
+            .expect("g2");
+        let _ = atlas.get_or_insert_with(glyph_key(1, false), &mut || unreachable!())?;
+
+        // Third glyph pushes shared total to 300 > 256 -> evicts coldest (g2, then g1) down to <= 160.
+        let g3 = atlas
+            .get_or_insert_with(glyph_key(3, false), &mut || {
+                Ok(Some((glyph_size, Cow::Owned(vec![3u8; 100]))))
+            })?
+            .expect("g3");
+
+        assert!(atlas.shared_glyph_bytes() <= 160);
+        assert!(atlas.read_state().backend.tile(g3.tile_id).is_some());
+        assert!(atlas.read_state().backend.tile(g2.tile_id).is_none());
+        assert!(atlas.read_state().backend.tile(g1.tile_id).is_none());
+        // Standalone image tile must remain untouched.
+        assert!(atlas.read_state().backend.tile(img.tile_id).is_some());
+        assert_eq!(atlas.texture_bytes(img.texture_id), 1024);
+
+        let reclaimed = atlas.trim_shared_glyphs(0);
+        assert_eq!(reclaimed, 100);
+        assert_eq!(atlas.shared_glyph_bytes(), 0);
+        assert!(atlas.read_state().backend.tile(img.tile_id).is_some());
         Ok(())
     }
 }

@@ -14,7 +14,11 @@ pub const MACOS_RENDERER_ENV: &str = "GPUI_MACOS_RENDERER";
 pub const PURGEABLE_IDLE: Duration = Duration::from_millis(100);
 
 /// Delay after the last frame before the previous spare surface becomes purgeable.
-pub const SPARE_IDLE: Duration = Duration::from_secs(2);
+pub const SPARE_IDLE: Duration = Duration::from_millis(200);
+
+/// Delay after the last frame before an idle non-displayed spare surface is dropped entirely so
+/// its kernel backing object stops contributing to unmapped physical footprint while visible.
+pub const SPARE_DROP_IDLE: Duration = Duration::from_millis(1_000);
 
 /// Rendering backend selected for Apple windows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +61,7 @@ pub(crate) struct SlotReclaimSnapshot {
 pub(crate) enum SlotAction {
     Keep,
     MarkPurgeable,
+    DropSlot,
     RetryLater,
 }
 
@@ -70,13 +75,25 @@ pub(crate) fn evaluate_reclaim_pass(
     let mut need_retry = false;
     let mut next_delay: Option<Duration> = None;
 
+    let mut schedule_at = |delay: Duration| {
+        next_delay = Some(match next_delay {
+            Some(existing) => existing.min(delay),
+            None => delay,
+        });
+    };
+
     for slot in slots {
-        if slot.purgeable {
-            actions.push(SlotAction::Keep);
-            continue;
-        }
         if occluded {
-            if slot.in_use {
+            if !slot.is_shown {
+                if slot.in_use {
+                    actions.push(SlotAction::RetryLater);
+                    need_retry = true;
+                } else {
+                    actions.push(SlotAction::DropSlot);
+                }
+            } else if slot.purgeable {
+                actions.push(SlotAction::Keep);
+            } else if slot.in_use {
                 actions.push(SlotAction::RetryLater);
                 need_retry = true;
             } else {
@@ -93,27 +110,31 @@ pub(crate) fn evaluate_reclaim_pass(
         } else {
             PURGEABLE_IDLE
         };
-        let elapsed = elapsed_since_draw.unwrap_or(required_wait);
-        if elapsed < required_wait {
+        let elapsed = elapsed_since_draw.unwrap_or(SPARE_DROP_IDLE);
+        if elapsed >= SPARE_DROP_IDLE {
+            if slot.in_use {
+                actions.push(SlotAction::RetryLater);
+                need_retry = true;
+            } else {
+                actions.push(SlotAction::DropSlot);
+            }
+        } else if elapsed < required_wait {
             actions.push(SlotAction::Keep);
-            let remaining = required_wait.saturating_sub(elapsed);
-            next_delay = Some(match next_delay {
-                Some(existing) => existing.min(remaining),
-                None => remaining,
-            });
+            schedule_at(required_wait.saturating_sub(elapsed));
+        } else if slot.purgeable {
+            actions.push(SlotAction::Keep);
+            schedule_at(SPARE_DROP_IDLE.saturating_sub(elapsed));
         } else if slot.in_use {
             actions.push(SlotAction::RetryLater);
             need_retry = true;
         } else {
             actions.push(SlotAction::MarkPurgeable);
+            schedule_at(SPARE_DROP_IDLE.saturating_sub(elapsed));
         }
     }
 
     if need_retry {
-        next_delay = Some(match next_delay {
-            Some(existing) => existing.min(PURGEABLE_IDLE),
-            None => PURGEABLE_IDLE,
-        });
+        schedule_at(PURGEABLE_IDLE);
     }
 
     (actions, next_delay)
@@ -148,8 +169,8 @@ mod apple_impl {
 
     /// `kCVPixelFormatType_32BGRA`, matching little-endian premultiplied `0xAARRGGBB`.
     const PIXEL_FORMAT_BGRA: u32 = u32::from_be_bytes(*b"BGRA");
-    /// Maximum surfaces kept in the pool (displayed + queued + drawing).
-    const MAX_SURFACES: usize = 3;
+    /// Maximum surfaces kept in the pool (displayed + single double-buffered spare).
+    const MAX_SURFACES: usize = 2;
     /// Maximum surface dimension per axis to guard against pathological allocations.
     const MAX_SURFACE_DIM: u32 = 16_384;
     /// Maximum wait for WindowServer to release an in-use surface before skipping a frame.
@@ -361,9 +382,14 @@ mod apple_impl {
                 .collect();
             let elapsed = self.idle_since.map(|since| since.elapsed());
             let (actions, next_delay) = evaluate_reclaim_pass(&snapshots, self.occluded, elapsed);
-            for (slot, action) in self.surfaces.iter_mut().zip(actions) {
-                if action == SlotAction::MarkPurgeable {
+            for (slot, action) in self.surfaces.iter_mut().zip(&actions) {
+                if *action == SlotAction::MarkPurgeable {
                     slot.set_purgeable(true);
+                }
+            }
+            for idx in (0..actions.len()).rev() {
+                if actions[idx] == SlotAction::DropSlot {
+                    self.remove_slot(idx);
                 }
             }
             if next_delay.is_none() {
@@ -508,6 +534,11 @@ mod apple_impl {
                     (lost, None)
                 }
             };
+            if occluded {
+                let _ = self
+                    .atlas
+                    .trim_shared_glyphs(gpui_swrast::OCCLUDED_SHARED_GLYPH_TARGET_BYTES);
+            }
             if let Some(delay) = next_delay {
                 schedule_idle_reclaim(&self.pool, delay);
             }
@@ -735,7 +766,7 @@ mod tests {
     }
 
     #[test]
-    fn idle_reclaim_stages_extra_surface_at_100ms_and_spare_at_2s() {
+    fn idle_reclaim_stages_extra_surface_at_100ms_and_spare_at_200ms() {
         let slots = [
             SlotReclaimSnapshot {
                 is_shown: true,
@@ -757,7 +788,7 @@ mod tests {
             },
         ];
 
-        // At 120ms: extra surface becomes purgeable immediately, spare waits for 2s.
+        // At 120ms: extra surface becomes purgeable immediately, spare waits for 200ms.
         let (actions, next) =
             evaluate_reclaim_pass(&slots, false, Some(Duration::from_millis(120)));
         assert_eq!(
@@ -768,9 +799,9 @@ mod tests {
                 SlotAction::MarkPurgeable,
             ]
         );
-        assert_eq!(next, Some(Duration::from_millis(1880)));
+        assert_eq!(next, Some(Duration::from_millis(80)));
 
-        // At 2.1s: spare also becomes purgeable; only shown stays non-volatile and timer stops.
+        // At 220ms: spare becomes purgeable and schedules final drop at 1000ms.
         let after_extra = [
             slots[0],
             slots[1],
@@ -780,7 +811,7 @@ mod tests {
             },
         ];
         let (actions, next) =
-            evaluate_reclaim_pass(&after_extra, false, Some(Duration::from_millis(2100)));
+            evaluate_reclaim_pass(&after_extra, false, Some(Duration::from_millis(220)));
         assert_eq!(
             actions,
             vec![
@@ -789,11 +820,31 @@ mod tests {
                 SlotAction::Keep,
             ]
         );
+        assert_eq!(next, Some(Duration::from_millis(780)));
+
+        // At 1050ms: both non-displayed surfaces are dropped completely and timer stops.
+        let after_spare = [
+            slots[0],
+            SlotReclaimSnapshot {
+                purgeable: true,
+                ..slots[1]
+            },
+            SlotReclaimSnapshot {
+                purgeable: true,
+                ..slots[2]
+            },
+        ];
+        let (actions, next) =
+            evaluate_reclaim_pass(&after_spare, false, Some(Duration::from_millis(1050)));
+        assert_eq!(
+            actions,
+            vec![SlotAction::Keep, SlotAction::DropSlot, SlotAction::DropSlot]
+        );
         assert_eq!(next, None);
     }
 
     #[test]
-    fn occluded_window_reclaims_every_free_surface_and_retries_in_use_slot() {
+    fn occluded_window_drops_free_spares_and_reclaims_shown_surface() {
         let slots = [
             SlotReclaimSnapshot {
                 is_shown: true,
@@ -810,24 +861,15 @@ mod tests {
         ];
 
         let (actions, next) = evaluate_reclaim_pass(&slots, true, None);
-        assert_eq!(
-            actions,
-            vec![SlotAction::RetryLater, SlotAction::MarkPurgeable]
-        );
+        assert_eq!(actions, vec![SlotAction::RetryLater, SlotAction::DropSlot]);
         assert_eq!(next, Some(PURGEABLE_IDLE));
 
-        let released = [
-            SlotReclaimSnapshot {
-                in_use: false,
-                ..slots[0]
-            },
-            SlotReclaimSnapshot {
-                purgeable: true,
-                ..slots[1]
-            },
-        ];
+        let released = [SlotReclaimSnapshot {
+            in_use: false,
+            ..slots[0]
+        }];
         let (actions, next) = evaluate_reclaim_pass(&released, true, None);
-        assert_eq!(actions, vec![SlotAction::MarkPurgeable, SlotAction::Keep]);
+        assert_eq!(actions, vec![SlotAction::MarkPurgeable]);
         assert_eq!(next, None);
     }
 }
