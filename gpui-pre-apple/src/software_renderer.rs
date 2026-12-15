@@ -65,6 +65,30 @@ pub(crate) enum SlotAction {
     RetryLater,
 }
 
+/// Pure slot selection prioritizing the currently shown surface whenever WindowServer has already
+/// released it, preventing low-frequency repaints (such as 500ms text-cursor blinks) from waking
+/// and dirtying an idle double-buffered spare surface.
+pub(crate) fn select_acquire_slot(
+    shown: Option<usize>,
+    spare: Option<usize>,
+    next: usize,
+    in_use: &[bool],
+) -> Option<usize> {
+    let count = in_use.len();
+    if count == 0 {
+        return None;
+    }
+    if let Some(k) = shown.filter(|&k| k < count && !in_use[k]) {
+        return Some(k);
+    }
+    if let Some(k) = spare.filter(|&k| k < count && !in_use[k]) {
+        return Some(k);
+    }
+    (0..count)
+        .map(|offset| (next + offset) % count)
+        .find(|&k| !in_use[k])
+}
+
 /// Computes per-slot purgeability transitions and the next timer delay without OS calls.
 pub(crate) fn evaluate_reclaim_pass(
     slots: &[SlotReclaimSnapshot],
@@ -165,7 +189,9 @@ mod apple_impl {
     use objc2_quartz_core::{CALayer, CATransaction};
     use parking_lot::Mutex;
 
-    use super::{PURGEABLE_IDLE, SlotAction, SlotReclaimSnapshot, evaluate_reclaim_pass};
+    use super::{
+        PURGEABLE_IDLE, SlotAction, SlotReclaimSnapshot, evaluate_reclaim_pass, select_acquire_slot,
+    };
 
     /// `kCVPixelFormatType_32BGRA`, matching little-endian premultiplied `0xAARRGGBB`.
     const PIXEL_FORMAT_BGRA: u32 = u32::from_be_bytes(*b"BGRA");
@@ -333,11 +359,9 @@ mod apple_impl {
             if count == 0 {
                 return None;
             }
-            let spare = self
-                .spare
-                .filter(|&k| k < count && !self.surfaces[k].is_in_use());
-            let mut scan = (0..count).map(|offset| (self.next + offset) % count);
-            let index = spare.or_else(|| scan.find(|&k| !self.surfaces[k].is_in_use()))?;
+            let in_use: [bool; MAX_SURFACES] =
+                std::array::from_fn(|i| self.surfaces.get(i).is_some_and(IoSurfaceSlot::is_in_use));
+            let index = select_acquire_slot(self.shown, self.spare, self.next, &in_use[..count])?;
             self.next = (index + 1) % count;
             Some(index)
         }
@@ -666,9 +690,13 @@ mod apple_impl {
             {
                 let mut pool = self.pool.lock();
                 if index < pool.surfaces.len() {
-                    pool.spare = pool.shown.filter(|&prev| prev != index);
-                    pool.shown = Some(index);
-                    pool.idle_since = Some(Instant::now());
+                    if pool.shown != Some(index) {
+                        pool.spare = pool.shown;
+                        pool.shown = Some(index);
+                        pool.idle_since = Some(Instant::now());
+                    } else if pool.idle_since.is_none() && pool.surfaces.len() > 1 {
+                        pool.idle_since = Some(Instant::now());
+                    }
                 }
             }
             schedule_idle_reclaim(&self.pool, PURGEABLE_IDLE);
@@ -871,5 +899,25 @@ mod tests {
         let (actions, next) = evaluate_reclaim_pass(&released, true, None);
         assert_eq!(actions, vec![SlotAction::MarkPurgeable]);
         assert_eq!(next, None);
+    }
+
+    #[test]
+    fn acquire_reuses_idle_shown_surface_and_uses_spare_only_while_shown_is_in_use() {
+        // Low-frequency repaint (e.g., cursor blink): shown slot is no longer held by WindowServer,
+        // so reuse it in place and keep the spare untouched for idle drop.
+        assert_eq!(
+            select_acquire_slot(Some(0), Some(1), 1, &[false, false]),
+            Some(0)
+        );
+        // Interactive 60fps repaint: shown slot is still held by WindowServer -> acquire spare.
+        assert_eq!(
+            select_acquire_slot(Some(0), Some(1), 0, &[true, false]),
+            Some(1)
+        );
+        // Both busy -> none available.
+        assert_eq!(
+            select_acquire_slot(Some(0), Some(1), 0, &[true, true]),
+            None
+        );
     }
 }
