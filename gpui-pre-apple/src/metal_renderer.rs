@@ -1,5 +1,7 @@
 use crate::metal_atlas::MetalAtlas;
-use crate::software_renderer::{AppleRendererMode, SoftwareRenderer, selected_apple_renderer_mode};
+use crate::software_renderer::{
+    AppleRendererMode, SoftwareLayerCommit, SoftwareRenderer, selected_apple_renderer_mode,
+};
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
 use gpui::{
@@ -173,6 +175,40 @@ enum RendererBackend {
     Metal(Box<MetalRendererBackend>),
 }
 
+/// Deferred CoreAnimation commit returned by [`MetalRenderer::draw_deferred`],
+/// [`MetalRenderer::set_occluded_deferred`], and [`MetalRenderer::destroy_deferred`].
+///
+/// Window hosts should release non-reentrant state locks before calling [`Self::commit`] so that
+/// any CoreAnimation layer mutations execute outside the lock.
+#[must_use = "deferred layer commit must be applied after releasing window locks"]
+pub struct PendingLayerCommit {
+    software: Option<SoftwareLayerCommit>,
+}
+
+impl PendingLayerCommit {
+    const fn noop() -> Self {
+        Self { software: None }
+    }
+
+    const fn from_software(commit: SoftwareLayerCommit) -> Self {
+        Self {
+            software: Some(commit),
+        }
+    }
+
+    pub fn is_noop(&self) -> bool {
+        self.software
+            .as_ref()
+            .is_none_or(SoftwareLayerCommit::is_noop)
+    }
+
+    pub fn commit(self) {
+        if let Some(commit) = self.software {
+            commit.commit();
+        }
+    }
+}
+
 /// Unified Apple scene renderer defaulting to the zero-Metal 2D `IOSurface` software backend on
 /// macOS while retaining full `GPUI_MACOS_RENDERER=metal` hardware fallback.
 pub struct MetalRenderer {
@@ -339,23 +375,56 @@ impl MetalRenderer {
     /// Notifies the renderer of window occlusion state transitions. Returns `true` when the
     /// displayed surface was reclaimed by the OS while hidden and should be redrawn.
     pub fn set_occluded(&mut self, occluded: bool) -> bool {
+        let (needs_redraw, commit) = self.set_occluded_deferred(occluded);
+        commit.commit();
+        needs_redraw
+    }
+
+    /// Updates occlusion state and returns a deferred [`PendingLayerCommit`] to execute after
+    /// releasing any non-reentrant window state lock.
+    pub fn set_occluded_deferred(&mut self, occluded: bool) -> (bool, PendingLayerCommit) {
         match &mut self.backend {
-            RendererBackend::Software(software) => software.set_occluded(occluded),
-            RendererBackend::Metal(_) => false,
+            RendererBackend::Software(software) => {
+                let (needs_redraw, commit) = software.set_occluded_deferred(occluded);
+                (needs_redraw, PendingLayerCommit::from_software(commit))
+            }
+            RendererBackend::Metal(_) => (false, PendingLayerCommit::noop()),
         }
     }
 
     pub fn destroy(&mut self) {
+        self.destroy_deferred().commit();
+    }
+
+    /// Releases backing pools and returns a deferred [`PendingLayerCommit`] to detach the layer
+    /// contents outside window state locks.
+    pub fn destroy_deferred(&mut self) -> PendingLayerCommit {
         match &mut self.backend {
-            RendererBackend::Software(software) => software.destroy(),
-            RendererBackend::Metal(metal) => metal.destroy(),
+            RendererBackend::Software(software) => {
+                PendingLayerCommit::from_software(software.destroy_deferred())
+            }
+            RendererBackend::Metal(metal) => {
+                metal.destroy();
+                PendingLayerCommit::noop()
+            }
         }
     }
 
     pub fn draw(&mut self, scene: &Scene) {
+        self.draw_deferred(scene).commit();
+    }
+
+    /// Draws `scene` and returns a deferred [`PendingLayerCommit`] so callers can drop window
+    /// state locks before committing software `CALayer` contents.
+    pub fn draw_deferred(&mut self, scene: &Scene) -> PendingLayerCommit {
         match &mut self.backend {
-            RendererBackend::Software(software) => software.draw(scene),
-            RendererBackend::Metal(metal) => metal.draw(scene),
+            RendererBackend::Software(software) => {
+                PendingLayerCommit::from_software(software.draw_deferred(scene))
+            }
+            RendererBackend::Metal(metal) => {
+                metal.draw(scene);
+                PendingLayerCommit::noop()
+            }
         }
     }
 
@@ -2195,6 +2264,65 @@ mod tests {
         let _ = renderer.set_occluded(true);
         let _ = renderer.set_occluded(false);
         renderer.destroy();
+        Ok(())
+    }
+
+    #[test]
+    fn counterexample_software_deferred_commit_runs_after_lock_release_with_presents_with_transaction()
+    -> Result<()> {
+        let state = Mutex::new(MetalRenderer::new_software(true, false)?);
+        let drawable = size(DevicePixels(64), DevicePixels(48));
+        let bounds = Bounds {
+            origin: Point::default(),
+            size: size(ScaledPixels(64.0), ScaledPixels(48.0)),
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(gpui::Quad {
+            bounds: Bounds {
+                origin: gpui::point(ScaledPixels(4.0), ScaledPixels(4.0)),
+                size: size(ScaledPixels(32.0), ScaledPixels(24.0)),
+            },
+            content_mask: ContentMask { bounds },
+            background: gpui::blue().into(),
+            ..Default::default()
+        });
+        scene.finish();
+
+        // Simulate windowDidBecomeKey:/displayLayer: setting `presents_with_transaction(true)`
+        // and drawing under a non-reentrant window mutex, committing only after the guard drops.
+        let draw_commit = {
+            let mut renderer = state.lock();
+            renderer.update_drawable_size(drawable);
+            renderer.set_presents_with_transaction(true);
+            assert!(renderer.presents_with_transaction());
+            renderer.draw_deferred(&scene)
+        };
+        assert!(!draw_commit.is_noop());
+        assert!(state.try_lock().is_some());
+        draw_commit.commit();
+
+        let (needs_redraw_on_hide, occlude_commit) = {
+            let mut renderer = state.lock();
+            renderer.set_occluded_deferred(true)
+        };
+        assert!(!needs_redraw_on_hide);
+        assert!(!occlude_commit.is_noop());
+        occlude_commit.commit();
+
+        let (needs_redraw_on_show, show_commit) = {
+            let mut renderer = state.lock();
+            renderer.set_occluded_deferred(false)
+        };
+        assert!(needs_redraw_on_show);
+        assert!(show_commit.is_noop());
+        show_commit.commit();
+
+        let destroy_commit = {
+            let mut renderer = state.lock();
+            renderer.destroy_deferred()
+        };
+        assert!(!destroy_commit.is_noop());
+        destroy_commit.commit();
         Ok(())
     }
 }

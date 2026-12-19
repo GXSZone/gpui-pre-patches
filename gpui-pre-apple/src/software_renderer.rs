@@ -52,6 +52,53 @@ pub fn selected_apple_renderer_mode() -> AppleRendererMode {
     }
 }
 
+/// Maximum surfaces kept in the pool (`shown` + double-buffered `spare` + on-demand `extra`
+/// third buffer to absorb multi-display/high-refresh presentation spikes without dropping frames).
+/// Extra buffers are marked purgeable after [`PURGEABLE_IDLE`] and dropped after
+/// [`SPARE_DROP_IDLE`], keeping idle memory identical to single-buffering.
+pub(crate) const MAX_SURFACES: usize = 3;
+
+/// Pure CoreAnimation transaction plan for presenting or clearing a software `CALayer`.
+///
+/// Software rendering updates `CALayer.contents` directly, which always commits atomically as part
+/// of the active `CATransaction`. Calling `CATransaction::flush()` inside a frame callback or
+/// `windowDidBecomeKey:` forces a synchronous `NSDisplayCycleFlush` that can re-enter AppKit view
+/// callbacks (such as `resetCursorRects`) while the window state mutex or GPUI `AppCell` borrow is
+/// still held, causing a main-thread self-deadlock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LayerTransactionPlan {
+    pub disable_actions: bool,
+    pub flush_transaction: bool,
+    pub opaque: Option<bool>,
+    pub clear_contents_before_set: bool,
+    pub set_contents: bool,
+}
+
+/// Computes the CoreAnimation commit plan for presenting an `IOSurface` onto the software layer.
+pub(crate) const fn plan_software_layer_commit(
+    _presents_with_transaction: bool,
+    opaque_update: Option<bool>,
+) -> LayerTransactionPlan {
+    LayerTransactionPlan {
+        disable_actions: true,
+        flush_transaction: false,
+        opaque: opaque_update,
+        clear_contents_before_set: true,
+        set_contents: true,
+    }
+}
+
+/// Computes the CoreAnimation commit plan for detaching `CALayer.contents` on occlusion or destroy.
+pub(crate) const fn plan_software_clear_commit() -> LayerTransactionPlan {
+    LayerTransactionPlan {
+        disable_actions: true,
+        flush_transaction: false,
+        opaque: None,
+        clear_contents_before_set: true,
+        set_contents: false,
+    }
+}
+
 /// Pure scheduling decision for deciding which `IOSurface` slots can transition to purgeable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SlotReclaimSnapshot {
@@ -220,20 +267,131 @@ mod apple_impl {
     use parking_lot::Mutex;
 
     use super::{
-        PURGEABLE_IDLE, SlotAction, SlotReclaimSnapshot, can_update_shown_in_place,
-        evaluate_reclaim_pass, select_acquire_slot,
+        MAX_SURFACES, PURGEABLE_IDLE, SlotAction, SlotReclaimSnapshot, can_update_shown_in_place,
+        evaluate_reclaim_pass, plan_software_clear_commit, plan_software_layer_commit,
+        select_acquire_slot,
     };
 
     /// `kCVPixelFormatType_32BGRA`, matching little-endian premultiplied `0xAARRGGBB`.
     const PIXEL_FORMAT_BGRA: u32 = u32::from_be_bytes(*b"BGRA");
-    /// Maximum surfaces kept in the pool (displayed + single double-buffered spare).
-    const MAX_SURFACES: usize = 2;
     /// Maximum surface dimension per axis to guard against pathological allocations.
     const MAX_SURFACE_DIM: u32 = 16_384;
     /// Maximum wait for WindowServer to release an in-use surface before skipping a frame.
     const SURFACE_WAIT: Duration = Duration::from_millis(4);
     /// `<mach/kern_return.h>` `KERN_SUCCESS`.
     const KERN_SUCCESS: i32 = 0;
+
+    enum SoftwareLayerCommitOp {
+        Noop,
+        SetOpaque {
+            layer: Retained<CALayer>,
+            opaque: bool,
+        },
+        Present {
+            layer: Retained<CALayer>,
+            surface: CFRetained<IOSurfaceRef>,
+            opaque_update: Option<bool>,
+            presents_with_transaction: bool,
+        },
+        Clear {
+            layer: Retained<CALayer>,
+        },
+    }
+
+    /// Deferred CoreAnimation commit returned by [`SoftwareRenderer`] so window callers can release
+    /// non-reentrant state locks before mutating `CALayer` / `CATransaction` state.
+    #[must_use = "deferred CALayer commit must be applied after releasing window locks"]
+    pub(crate) struct SoftwareLayerCommit(SoftwareLayerCommitOp);
+
+    impl SoftwareLayerCommit {
+        pub(crate) const fn noop() -> Self {
+            Self(SoftwareLayerCommitOp::Noop)
+        }
+
+        fn set_opaque(layer: Retained<CALayer>, opaque: bool) -> Self {
+            Self(SoftwareLayerCommitOp::SetOpaque { layer, opaque })
+        }
+
+        fn present(
+            layer: Retained<CALayer>,
+            surface: CFRetained<IOSurfaceRef>,
+            opaque_update: Option<bool>,
+            presents_with_transaction: bool,
+        ) -> Self {
+            Self(SoftwareLayerCommitOp::Present {
+                layer,
+                surface,
+                opaque_update,
+                presents_with_transaction,
+            })
+        }
+
+        fn clear(layer: Retained<CALayer>) -> Self {
+            Self(SoftwareLayerCommitOp::Clear { layer })
+        }
+
+        pub(crate) const fn is_noop(&self) -> bool {
+            matches!(self.0, SoftwareLayerCommitOp::Noop)
+        }
+
+        pub(crate) fn commit(self) {
+            match self.0 {
+                SoftwareLayerCommitOp::Noop => {}
+                SoftwareLayerCommitOp::SetOpaque { layer, opaque } => {
+                    layer.setOpaque(opaque);
+                }
+                SoftwareLayerCommitOp::Present {
+                    layer,
+                    surface,
+                    opaque_update,
+                    presents_with_transaction,
+                } => {
+                    let plan = plan_software_layer_commit(presents_with_transaction, opaque_update);
+                    if let Some(opaque) = plan.opaque {
+                        layer.setOpaque(opaque);
+                    }
+                    CATransaction::begin();
+                    CATransaction::setDisableActions(plan.disable_actions);
+                    // Clearing `contents` before re-assigning forces CoreAnimation to commit
+                    // refreshed pixel contents even when the same `IOSurface` handle is reused.
+                    // SAFETY: `IOSurfaceRef` is toll-free bridged to ObjC `IOSurface`, valid as
+                    // `CALayer.contents`, and `surface` stays retained across the call.
+                    unsafe {
+                        if plan.clear_contents_before_set {
+                            layer.setContents(None);
+                        }
+                        if plan.set_contents {
+                            let contents: &AnyObject =
+                                &*CFRetained::as_ptr(&surface).as_ptr().cast::<AnyObject>();
+                            layer.setContents(Some(contents));
+                        }
+                    }
+                    CATransaction::commit();
+                    debug_assert!(
+                        !plan.flush_transaction,
+                        "software CALayer commits must never call CATransaction::flush()"
+                    );
+                }
+                SoftwareLayerCommitOp::Clear { layer } => {
+                    let plan = plan_software_clear_commit();
+                    CATransaction::begin();
+                    CATransaction::setDisableActions(plan.disable_actions);
+                    // SAFETY: Clearing `CALayer.contents` releases WindowServer's reference to
+                    // any active `IOSurface` without triggering a synchronous display-cycle flush.
+                    unsafe {
+                        if plan.clear_contents_before_set {
+                            layer.setContents(None);
+                        }
+                    }
+                    CATransaction::commit();
+                    debug_assert!(
+                        !plan.flush_transaction,
+                        "software CALayer clears must never call CATransaction::flush()"
+                    );
+                }
+            }
+        }
+    }
 
     struct SendIoSurface(CFRetained<IOSurfaceRef>);
 
@@ -586,15 +744,18 @@ mod apple_impl {
         /// occluded (window hidden or covered), returning `true` upon becoming visible again so the
         /// window immediately paints a fresh frame without keeping hidden surfaces resident.
         pub(crate) fn set_occluded(&mut self, occluded: bool) -> bool {
+            let (needs_redraw, commit) = self.set_occluded_deferred(occluded);
+            commit.commit();
+            needs_redraw
+        }
+
+        /// Performs occlusion pool/cache updates without touching CoreAnimation directly, returning
+        /// a deferred [`SoftwareLayerCommit`] to execute after releasing window locks.
+        pub(crate) fn set_occluded_deferred(
+            &mut self,
+            occluded: bool,
+        ) -> (bool, SoftwareLayerCommit) {
             if occluded {
-                CATransaction::begin();
-                CATransaction::setDisableActions(true);
-                // SAFETY: Clearing `CALayer.contents` immediately releases WindowServer's reference
-                // to the displayed `IOSurface` so its physical pages are reclaimed without waiting.
-                unsafe {
-                    self.layer.setContents(None);
-                }
-                CATransaction::commit();
                 {
                     let mut pool = self.pool.lock();
                     pool.occluded = true;
@@ -604,7 +765,7 @@ mod apple_impl {
                 let _ = self
                     .atlas
                     .trim_shared_glyphs(gpui_swrast::OCCLUDED_SHARED_GLYPH_TARGET_BYTES);
-                return false;
+                return (false, SoftwareLayerCommit::clear(self.layer.clone()));
             }
 
             let lost_shown = {
@@ -621,21 +782,20 @@ mod apple_impl {
             if lost_shown {
                 self.rasterizer.reset_frame_cache();
             }
-            lost_shown
+            (lost_shown, SoftwareLayerCommit::noop())
         }
 
         pub(crate) fn destroy(&mut self) {
-            CATransaction::begin();
-            CATransaction::setDisableActions(true);
-            // SAFETY: Clearing `CALayer.contents` releases WindowServer's reference to any active
-            // `IOSurface`.
-            unsafe {
-                self.layer.setContents(None);
-            }
-            CATransaction::commit();
+            self.destroy_deferred().commit();
+        }
+
+        /// Clears backing pools and caches without touching CoreAnimation directly, returning a
+        /// deferred [`SoftwareLayerCommit`] to detach `CALayer.contents` outside window locks.
+        pub(crate) fn destroy_deferred(&mut self) -> SoftwareLayerCommit {
             self.pool.lock().clear();
             self.rasterizer.reset_frame_cache();
             self.atlas.clear();
+            SoftwareLayerCommit::clear(self.layer.clone())
         }
 
         fn resolved_drawable_size(&self) -> Size<DevicePixels> {
@@ -651,23 +811,35 @@ mod apple_impl {
         }
 
         pub(crate) fn draw(&mut self, scene: &Scene) {
+            self.draw_deferred(scene).commit();
+        }
+
+        /// Rasterizes `scene` into an `IOSurface` and returns a deferred [`SoftwareLayerCommit`]
+        /// so the caller can release window state locks before updating `CALayer` / `CATransaction`.
+        pub(crate) fn draw_deferred(&mut self, scene: &Scene) -> SoftwareLayerCommit {
             let viewport_size = self.resolved_drawable_size();
             let width = viewport_size.width.0.max(0) as u32;
             let height = viewport_size.height.0.max(0) as u32;
             if width == 0 || height == 0 {
-                return;
+                return SoftwareLayerCommit::noop();
             }
 
             let shows_native_views = !scene.native_views.is_empty();
-            if shows_native_views != self.shows_native_views {
+            let opaque_update = if shows_native_views != self.shows_native_views {
                 self.shows_native_views = shows_native_views;
-                self.layer.setOpaque(self.opaque && !shows_native_views);
-            }
+                Some(self.opaque && !shows_native_views)
+            } else {
+                None
+            };
+            let early_commit = |layer: &Retained<CALayer>| match opaque_update {
+                Some(opaque) => SoftwareLayerCommit::set_opaque(layer.clone(), opaque),
+                None => SoftwareLayerCommit::noop(),
+            };
             let transparent = !self.opaque || shows_native_views;
 
-            let diff = self
-                .rasterizer
-                .plan_scene_diff(scene, &self.atlas, viewport_size, transparent);
+            let diff =
+                self.rasterizer
+                    .plan_scene_diff(scene, &self.atlas, viewport_size, transparent);
 
             let (surface_ref, stride_pixels, index, effective_dirty) = {
                 let mut pool = self.pool.lock();
@@ -684,7 +856,7 @@ mod apple_impl {
                         .is_some_and(|slot| !slot.purgeable);
 
                 if diff == SceneDiff::Unchanged && shown_valid {
-                    return;
+                    return early_commit(&self.layer);
                 }
 
                 let elapsed_since_present = pool.last_present.map(|t| t.elapsed());
@@ -711,7 +883,7 @@ mod apple_impl {
                 } else {
                     let Some(acquired) = pool.acquire() else {
                         log::warn!("gpui_apple: unable to acquire IOSurface ({width}x{height})");
-                        return;
+                        return early_commit(&self.layer);
                     };
                     (acquired, false)
                 };
@@ -736,7 +908,7 @@ mod apple_impl {
                 );
                 self.pool.lock().remove_slot(index);
                 self.rasterizer.reset_frame_cache();
-                return;
+                return early_commit(&self.layer);
             }
 
             let base_ptr = surface_ref.base_address().as_ptr().cast::<u32>();
@@ -745,7 +917,7 @@ mod apple_impl {
                 unsafe {
                     surface_ref.unlock(IOSurfaceLockOptions::empty(), ptr::null_mut());
                 }
-                return;
+                return early_commit(&self.layer);
             };
             if !base_ptr.is_aligned() {
                 // SAFETY: Matches the successful `lock` above.
@@ -753,7 +925,7 @@ mod apple_impl {
                     surface_ref.unlock(IOSurfaceLockOptions::empty(), ptr::null_mut());
                 }
                 log::error!("gpui_apple: IOSurface base address is not u32-aligned");
-                return;
+                return early_commit(&self.layer);
             }
 
             // SAFETY: The surface is locked for CPU writes, `base_ptr` is aligned and valid for
@@ -788,24 +960,6 @@ mod apple_impl {
                 surface_ref.unlock(IOSurfaceLockOptions::empty(), ptr::null_mut());
             }
 
-            CATransaction::begin();
-            CATransaction::setDisableActions(true);
-            // Clearing `contents` before re-assigning forces CoreAnimation to commit refreshed
-            // pixel contents even when the same `IOSurface` handle is reused.
-            // SAFETY: `IOSurfaceRef` is toll-free bridged to ObjC `IOSurface`, valid as
-            // `CALayer.contents`, and `surface_ref` stays retained across the call.
-            unsafe {
-                let contents: &AnyObject = &*CFRetained::as_ptr(&surface_ref)
-                    .as_ptr()
-                    .cast::<AnyObject>();
-                self.layer.setContents(None);
-                self.layer.setContents(Some(contents));
-            }
-            CATransaction::commit();
-            if self.presents_with_transaction {
-                CATransaction::flush();
-            }
-
             self.rasterizer.commit_planned_frame();
             {
                 let mut pool = self.pool.lock();
@@ -823,6 +977,13 @@ mod apple_impl {
                 }
             }
             schedule_idle_reclaim(&self.pool, PURGEABLE_IDLE);
+
+            SoftwareLayerCommit::present(
+                self.layer.clone(),
+                surface_ref,
+                opaque_update,
+                self.presents_with_transaction,
+            )
         }
 
         #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
@@ -873,7 +1034,7 @@ mod apple_impl {
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-pub(crate) use apple_impl::SoftwareRenderer;
+pub(crate) use apple_impl::{SoftwareLayerCommit, SoftwareRenderer};
 
 #[cfg(test)]
 mod tests {
@@ -1082,5 +1243,173 @@ mod tests {
             Some(Duration::from_millis(10)),
             false
         ));
+    }
+
+    #[test]
+    fn counterexample_presents_with_transaction_never_flushes_catransaction() {
+        // Reproduces the windowDidBecomeKey:/displayLayer: path where `presents_with_transaction`
+        // is true while AppKit holds display-cycle cursor tracking state. Calling
+        // `CATransaction::flush()` here synchronously re-entered `resetCursorRects` and
+        // self-deadlocked on `MacWindowState`'s non-reentrant mutex.
+        let plan = plan_software_layer_commit(true, None);
+        assert!(!plan.flush_transaction);
+        assert!(plan.disable_actions);
+        assert!(plan.clear_contents_before_set);
+        assert!(plan.set_contents);
+        assert_eq!(plan.opaque, None);
+
+        let clear = plan_software_clear_commit();
+        assert!(!clear.flush_transaction);
+        assert!(clear.disable_actions);
+        assert!(clear.clear_contents_before_set);
+        assert!(!clear.set_contents);
+    }
+
+    #[test]
+    fn counterexample_triple_buffer_avoids_frame_drop_when_two_surfaces_in_use() {
+        assert!(MAX_SURFACES >= 3);
+        // When both shown (0) and spare (1) are still held by WindowServer during rapid
+        // multi-display wake/redraw bursts, an on-demand 3rd slot (2) avoids dropping frames.
+        assert_eq!(
+            select_acquire_slot(Some(0), Some(1), 0, &[true, true, false]),
+            Some(2)
+        );
+
+        let slots = [
+            SlotReclaimSnapshot {
+                is_shown: true,
+                is_spare: false,
+                purgeable: false,
+                in_use: true,
+            },
+            SlotReclaimSnapshot {
+                is_shown: false,
+                is_spare: true,
+                purgeable: false,
+                in_use: false,
+            },
+            SlotReclaimSnapshot {
+                is_shown: false,
+                is_spare: false,
+                purgeable: false,
+                in_use: false,
+            },
+        ];
+        let (actions, _) = evaluate_reclaim_pass(&slots, false, Some(PURGEABLE_IDLE));
+        assert_eq!(actions[2], SlotAction::MarkPurgeable);
+
+        let (actions, next) = evaluate_reclaim_pass(&slots, false, Some(SPARE_DROP_IDLE));
+        assert_eq!(
+            actions,
+            vec![SlotAction::Keep, SlotAction::DropSlot, SlotAction::DropSlot]
+        );
+        assert_eq!(next, None);
+    }
+
+    #[test]
+    fn property_software_layer_commit_plan_never_flushes_across_all_state_combinations() {
+        for presents_with_transaction in [false, true] {
+            for opaque_update in [None, Some(false), Some(true)] {
+                let plan = plan_software_layer_commit(presents_with_transaction, opaque_update);
+                assert!(
+                    !plan.flush_transaction,
+                    "flush_transaction must remain false for presents={presents_with_transaction}, opaque={opaque_update:?}"
+                );
+                assert!(plan.disable_actions);
+                assert!(plan.clear_contents_before_set);
+                assert!(plan.set_contents);
+                assert_eq!(plan.opaque, opaque_update);
+            }
+        }
+    }
+
+    #[test]
+    fn property_reclaim_and_acquire_preserve_idle_memory_and_never_return_in_use_slot() {
+        let mut seed: u64 = 0x5EED_CAFE_1234_5678;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        for _ in 0..512 {
+            let count = (next_u64() as usize) % (MAX_SURFACES + 1);
+            let mut in_use = Vec::with_capacity(count);
+            let mut slots = Vec::with_capacity(count);
+
+            let shown = if count > 0 && (next_u64() & 1) == 1 {
+                Some((next_u64() as usize) % count)
+            } else {
+                None
+            };
+            let spare = if count > 1 && (next_u64() & 1) == 1 {
+                let candidate = (next_u64() as usize) % count;
+                (Some(candidate) != shown).then_some(candidate)
+            } else {
+                None
+            };
+            let next_cursor = if count > 0 {
+                (next_u64() as usize) % count
+            } else {
+                0
+            };
+
+            for idx in 0..count {
+                let busy = (next_u64() & 1) == 1;
+                let purgeable = !busy && (next_u64() & 1) == 1;
+                in_use.push(busy);
+                slots.push(SlotReclaimSnapshot {
+                    is_shown: Some(idx) == shown,
+                    is_spare: Some(idx) == spare,
+                    purgeable,
+                    in_use: busy,
+                });
+            }
+
+            let selected = select_acquire_slot(shown, spare, next_cursor, &in_use);
+            let any_free = in_use.iter().any(|&busy| !busy);
+            assert_eq!(selected.is_some(), any_free);
+            if let Some(idx) = selected {
+                assert!(idx < count);
+                assert!(!in_use[idx]);
+                if let Some(shown_idx) = shown
+                    && !in_use[shown_idx]
+                {
+                    assert_eq!(idx, shown_idx);
+                }
+            }
+
+            let occluded = (next_u64() & 1) == 1;
+            let elapsed = if (next_u64() & 3) == 0 {
+                None
+            } else {
+                Some(Duration::from_millis(next_u64() % 1_500))
+            };
+            let (actions, next_delay) = evaluate_reclaim_pass(&slots, occluded, elapsed);
+            assert_eq!(actions.len(), count);
+            for (slot, action) in slots.iter().zip(&actions) {
+                if slot.in_use {
+                    assert!(
+                        !matches!(action, SlotAction::MarkPurgeable | SlotAction::DropSlot),
+                        "must never purge or drop an in-use IOSurface"
+                    );
+                }
+            }
+
+            if !occluded
+                && elapsed.is_none_or(|d| d >= SPARE_DROP_IDLE)
+                && slots.iter().all(|s| s.is_shown || !s.in_use)
+            {
+                for (slot, action) in slots.iter().zip(&actions) {
+                    if slot.is_shown {
+                        assert_eq!(*action, SlotAction::Keep);
+                    } else {
+                        assert_eq!(*action, SlotAction::DropSlot);
+                    }
+                }
+                assert_eq!(next_delay, None);
+            }
+        }
     }
 }

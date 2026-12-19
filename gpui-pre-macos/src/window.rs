@@ -402,12 +402,24 @@ pub(crate) unsafe fn set_active_window_cursor_style(style: CursorStyle) {
         };
 
         let window_state = get_window_state(&*active_window);
-        let mut window_state = window_state.lock();
-        if window_state.cursor_style != style {
-            window_state.cursor_style = style;
+        let invalidate = {
+            let mut window_state = window_state.lock();
+            if window_state.cursor_style != style {
+                window_state.cursor_style = style;
+                Some((
+                    window_state.native_window,
+                    window_state.native_view.as_ptr(),
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some((native_window, native_view)) = invalidate {
+            // Release `window_state` before notifying AppKit in case it synchronously rebuilds
+            // cursor rectangles via `resetCursorRects`.
             let _: () = msg_send![
-                window_state.native_window,
-                invalidateCursorRectsForView: window_state.native_view.as_ptr()
+                native_window,
+                invalidateCursorRectsForView: native_view
             ];
         }
     }
@@ -1465,31 +1477,37 @@ impl MacWindow {
 
 impl Drop for MacWindow {
     fn drop(&mut self) {
-        let mut this = self.0.lock();
-        // `accesskit_macos::SubclassingAdapter::for_window` strong-retains the
-        // window's content view, and that content view keeps the `GPUIView` it
-        // hosts alive. Together with the `Rc<Mutex<MacWindowState>>` parked in
-        // both views' `windowState` ivar, that forms
-        // `MacWindowState -> adapter -> content view -> GPUIView -> MacWindowState`,
-        // a cycle the delegate/`frame_source` teardown below cannot break. Drop
-        // the adapter here so the native view, its `CAMetalLayer` and the
-        // renderer's command queue are actually released with the window.
-        drop(this.accesskit_adapter.take());
-        this.renderer.destroy();
-        let window = this.native_window;
-        let sheet_parent = this.sheet_parent.take();
-        match &mut this.frame_source {
-            FrameSource::View(link) => link.invalidate(),
-            FrameSource::DisplayLink(frame_source) => drop(frame_source.take()),
-        }
-        unsafe {
-            let _: () = msg_send![this.native_window, setDelegate: ptr::null_mut::<AnyObject>()];
-        }
-        this.input_handler.take();
-        // A delivery task queued by `report_visibility` may still run after the
-        // GPUI window is gone; without a callback it has nothing to notify.
-        this.visibility_callback.take();
-        this.foreground_executor
+        let (layer_commit, window, sheet_parent, foreground_executor) = {
+            let mut this = self.0.lock();
+            // `accesskit_macos::SubclassingAdapter::for_window` strong-retains the
+            // window's content view, and that content view keeps the `GPUIView` it
+            // hosts alive. Together with the `Rc<Mutex<MacWindowState>>` parked in
+            // both views' `windowState` ivar, that forms
+            // `MacWindowState -> adapter -> content view -> GPUIView -> MacWindowState`,
+            // a cycle the delegate/`frame_source` teardown below cannot break. Drop
+            // the adapter here so the native view, its `CAMetalLayer` and the
+            // renderer's command queue are actually released with the window.
+            drop(this.accesskit_adapter.take());
+            let layer_commit = this.renderer.destroy_deferred();
+            let window = this.native_window;
+            let sheet_parent = this.sheet_parent.take();
+            match &mut this.frame_source {
+                FrameSource::View(link) => link.invalidate(),
+                FrameSource::DisplayLink(frame_source) => drop(frame_source.take()),
+            }
+            unsafe {
+                let _: () =
+                    msg_send![this.native_window, setDelegate: ptr::null_mut::<AnyObject>()];
+            }
+            this.input_handler.take();
+            // A delivery task queued by `report_visibility` may still run after the
+            // GPUI window is gone; without a callback it has nothing to notify.
+            this.visibility_callback.take();
+            let foreground_executor = this.foreground_executor.clone();
+            (layer_commit, window, sheet_parent, foreground_executor)
+        };
+        layer_commit.commit();
+        foreground_executor
             .spawn(async move {
                 unsafe {
                     if let Some(parent) = sheet_parent {
@@ -2254,12 +2272,15 @@ impl PlatformWindow for MacWindow {
         if let Some(view_link) = &self.2 {
             view_link.did_present();
         }
-        let mut this = self.0.lock();
-        let native_view_layout = native_views::plan_layout(&this, scene);
-        native_views::update_background(&mut this, scene);
-        native_views::scene_drawn(&mut this, scene);
-        this.renderer.draw(scene);
-        drop(this);
+        let (native_view_layout, layer_commit) = {
+            let mut this = self.0.lock();
+            let native_view_layout = native_views::plan_layout(&this, scene);
+            native_views::update_background(&mut this, scene);
+            native_views::scene_drawn(&mut this, scene);
+            let layer_commit = this.renderer.draw_deferred(scene);
+            (native_view_layout, layer_commit)
+        };
+        layer_commit.commit();
         native_views::apply_layout(&self.0, native_view_layout);
     }
 
@@ -2869,6 +2890,28 @@ pub(crate) unsafe fn native_cursor(style: CursorStyle) -> *mut AnyObject {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CursorRectDecision {
+    Apply(CursorStyle),
+    SkipNativeViewOwnsCursor,
+    DeferReentrantInvalidation,
+}
+
+fn try_read_cursor_rect_decision<T>(
+    state: &Mutex<T>,
+    inspect: impl FnOnce(&T) -> (bool, CursorStyle),
+) -> CursorRectDecision {
+    let Some(lock) = state.try_lock() else {
+        return CursorRectDecision::DeferReentrantInvalidation;
+    };
+    let (native_view_owns_cursor, cursor_style) = inspect(&lock);
+    if native_view_owns_cursor {
+        CursorRectDecision::SkipNativeViewOwnsCursor
+    } else {
+        CursorRectDecision::Apply(cursor_style)
+    }
+}
+
 extern "C" fn reset_cursor_rects(this: &AnyObject, _: Sel) {
     // SAFETY: AppKit invokes cursor-rect updates on the main thread for GPUIView instances,
     // whose WINDOW_STATE_IVAR is initialized when the view is created. The cursor registered
@@ -2877,12 +2920,31 @@ extern "C" fn reset_cursor_rects(this: &AnyObject, _: Sel) {
         let _: () = msg_send![super(this, class!(NSView)), resetCursorRects];
 
         let window_state = get_window_state(this);
-        let cursor_style = {
-            let lock = window_state.lock();
-            if native_views::native_view_sets_cursor(&lock) {
+        let cursor_style = match try_read_cursor_rect_decision(&window_state, |lock| {
+            (
+                native_views::native_view_sets_cursor(lock),
+                lock.cursor_style,
+            )
+        }) {
+            CursorRectDecision::Apply(style) => style,
+            CursorRectDecision::SkipNativeViewOwnsCursor => return,
+            CursorRectDecision::DeferReentrantInvalidation => {
+                // `MacWindowState` lives in `!Send` `Rc<Mutex<...>>` on the main thread, so a
+                // locked mutex here always means AppKit re-entered `resetCursorRects`
+                // synchronously while a window-state lock was held. Defer invalidation to the
+                // next runloop turn rather than self-deadlocking.
+                let window: *mut AnyObject = msg_send![this, window];
+                if !window.is_null() {
+                    let view_ptr = ptr::from_ref(this).cast_mut();
+                    let _: () = msg_send![
+                        window,
+                        performSelector: sel!(invalidateCursorRectsForView:),
+                        withObject: view_ptr,
+                        afterDelay: 0.0f64
+                    ];
+                }
                 return;
             }
-            lock.cursor_style
         };
 
         let cursor = native_cursor(cursor_style);
@@ -3344,12 +3406,14 @@ extern "C" fn window_did_change_occlusion_state(this: &AnyObject, _: Sel, _: *mu
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.lock();
     let mut redraw_view: Option<*mut AnyObject> = None;
+    let layer_commit;
     if lock
         .native_window()
         .occlusionState()
         .contains(NSWindowOcclusionState::Visible)
     {
-        let needs_redraw = lock.renderer.set_occluded(false);
+        let (needs_redraw, commit) = lock.renderer.set_occluded_deferred(false);
+        layer_commit = commit;
         if let FrameSource::View(frames) = &lock.frame_source {
             let frames = frames.clone();
             let native_view = lock.native_view.cast::<NSView>();
@@ -3368,9 +3432,11 @@ extern "C" fn window_did_change_occlusion_state(this: &AnyObject, _: Sel, _: *mu
         }
     } else {
         lock.stop_display_link();
-        lock.renderer.set_occluded(true);
+        let (_, commit) = lock.renderer.set_occluded_deferred(true);
+        layer_commit = commit;
     }
     drop(lock);
+    layer_commit.commit();
     if let Some(view) = redraw_view {
         // SAFETY: `view` is a live `GPUIView` on the main thread and `lock` has been released.
         unsafe {
@@ -3684,9 +3750,6 @@ extern "C" fn set_frame_size(this: &AnyObject, _: Sel, size: NSSize) {
         }
     }
 
-    let window_state = unsafe { get_window_state(this) };
-    let mut lock = window_state.as_ref().lock();
-
     let new_size = convert(size);
     let old_size = unsafe {
         let old_frame: NSRect = msg_send![this, frame];
@@ -3697,9 +3760,15 @@ extern "C" fn set_frame_size(this: &AnyObject, _: Sel, size: NSSize) {
         return;
     }
 
+    // Call `[super setFrameSize:]` before acquiring `window_state` so any synchronous AppKit
+    // callbacks (`resetCursorRects`, `viewDidChangeBackingProperties`, tracking-area updates)
+    // cannot collide with the non-reentrant window lock.
     unsafe {
         let _: () = msg_send![super(this, class!(NSView)), setFrameSize: size];
     }
+
+    let window_state = unsafe { get_window_state(this) };
+    let mut lock = window_state.as_ref().lock();
 
     let scale_factor = lock.scale_factor();
     let drawable_size = new_size.to_device_pixels(scale_factor);
@@ -4497,6 +4566,50 @@ mod tests {
                 .instance_variable(c"deviceDescription")
                 .expect("test screen description ivar")
                 .load::<*mut AnyObject>(screen)
+        }
+    }
+
+    #[test]
+    fn counterexample_reentrant_cursor_rect_check_defers_instead_of_deadlocking() {
+        let state = Mutex::new((false, CursorStyle::PointingHand));
+        let guard = state.lock();
+        // Same-thread re-entry while `MacWindowState` is locked must defer instead of blocking.
+        assert_eq!(
+            try_read_cursor_rect_decision(&state, |inner| *inner),
+            CursorRectDecision::DeferReentrantInvalidation
+        );
+        drop(guard);
+
+        assert_eq!(
+            try_read_cursor_rect_decision(&state, |inner| *inner),
+            CursorRectDecision::Apply(CursorStyle::PointingHand)
+        );
+    }
+
+    #[test]
+    fn property_cursor_rect_decision_matches_lock_and_native_view_ownership() {
+        let styles = [
+            CursorStyle::Arrow,
+            CursorStyle::IBeam,
+            CursorStyle::PointingHand,
+            CursorStyle::ResizeLeftRight,
+        ];
+        for locked in [false, true] {
+            for native_owns in [false, true] {
+                for style in styles {
+                    let state = Mutex::new((native_owns, style));
+                    let _guard = locked.then(|| state.lock());
+                    let actual = try_read_cursor_rect_decision(&state, |inner| *inner);
+                    let expected = if locked {
+                        CursorRectDecision::DeferReentrantInvalidation
+                    } else if native_owns {
+                        CursorRectDecision::SkipNativeViewOwnsCursor
+                    } else {
+                        CursorRectDecision::Apply(style)
+                    };
+                    assert_eq!(actual, expected);
+                }
+            }
         }
     }
 }
