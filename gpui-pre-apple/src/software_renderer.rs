@@ -58,45 +58,35 @@ pub fn selected_apple_renderer_mode() -> AppleRendererMode {
 /// [`SPARE_DROP_IDLE`], keeping idle memory identical to single-buffering.
 pub(crate) const MAX_SURFACES: usize = 3;
 
-/// Pure CoreAnimation transaction plan for presenting or clearing a software `CALayer`.
+/// CoreAnimation synchronization mode for software `CALayer.contents` commits.
 ///
-/// Software rendering updates `CALayer.contents` directly, which always commits atomically as part
-/// of the active `CATransaction`. Calling `CATransaction::flush()` inside a frame callback or
-/// `windowDidBecomeKey:` forces a synchronous `NSDisplayCycleFlush` that can re-enter AppKit view
-/// callbacks (such as `resetCursorRects`) while the window state mutex or GPUI `AppCell` borrow is
-/// still held, causing a main-thread self-deadlock.
+/// Updating `CALayer.contents` always participates atomically in the active `CATransaction`.
+/// Deliberately has no synchronous `flush` variant: calling `CATransaction::flush()` during
+/// `windowDidBecomeKey:` or `displayLayer:` forces a synchronous `NSDisplayCycleFlush` that
+/// re-enters AppKit callbacks (`resetCursorRects`, layout) mid-frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct LayerTransactionPlan {
-    pub disable_actions: bool,
-    pub flush_transaction: bool,
-    pub opaque: Option<bool>,
-    pub clear_contents_before_set: bool,
-    pub set_contents: bool,
+pub(crate) enum SoftwareLayerSync {
+    ImplicitTransaction,
 }
 
-/// Computes the CoreAnimation commit plan for presenting an `IOSurface` onto the software layer.
-pub(crate) const fn plan_software_layer_commit(
-    _presents_with_transaction: bool,
-    opaque_update: Option<bool>,
-) -> LayerTransactionPlan {
-    LayerTransactionPlan {
-        disable_actions: true,
-        flush_transaction: false,
-        opaque: opaque_update,
-        clear_contents_before_set: true,
-        set_contents: true,
+impl SoftwareLayerSync {
+    pub(crate) const fn disables_implicit_actions(self) -> bool {
+        match self {
+            Self::ImplicitTransaction => true,
+        }
+    }
+
+    pub(crate) const fn calls_catransaction_flush(self) -> bool {
+        match self {
+            Self::ImplicitTransaction => false,
+        }
     }
 }
 
-/// Computes the CoreAnimation commit plan for detaching `CALayer.contents` on occlusion or destroy.
-pub(crate) const fn plan_software_clear_commit() -> LayerTransactionPlan {
-    LayerTransactionPlan {
-        disable_actions: true,
-        flush_transaction: false,
-        opaque: None,
-        clear_contents_before_set: true,
-        set_contents: false,
-    }
+/// Resolves the synchronization mode for software `CALayer` presentation regardless of whether the
+/// caller requested synchronous transaction presentation (e.g. during resize or key activation).
+pub(crate) const fn software_layer_sync(_requested_transaction_sync: bool) -> SoftwareLayerSync {
+    SoftwareLayerSync::ImplicitTransaction
 }
 
 /// Pure scheduling decision for deciding which `IOSurface` slots can transition to purgeable.
@@ -268,8 +258,7 @@ mod apple_impl {
 
     use super::{
         MAX_SURFACES, PURGEABLE_IDLE, SlotAction, SlotReclaimSnapshot, can_update_shown_in_place,
-        evaluate_reclaim_pass, plan_software_clear_commit, plan_software_layer_commit,
-        select_acquire_slot,
+        evaluate_reclaim_pass, select_acquire_slot, software_layer_sync,
     };
 
     /// `kCVPixelFormatType_32BGRA`, matching little-endian premultiplied `0xAARRGGBB`.
@@ -280,118 +269,6 @@ mod apple_impl {
     const SURFACE_WAIT: Duration = Duration::from_millis(4);
     /// `<mach/kern_return.h>` `KERN_SUCCESS`.
     const KERN_SUCCESS: i32 = 0;
-
-    enum SoftwareLayerCommitOp {
-        Noop,
-        SetOpaque {
-            layer: Retained<CALayer>,
-            opaque: bool,
-        },
-        Present {
-            layer: Retained<CALayer>,
-            surface: CFRetained<IOSurfaceRef>,
-            opaque_update: Option<bool>,
-            presents_with_transaction: bool,
-        },
-        Clear {
-            layer: Retained<CALayer>,
-        },
-    }
-
-    /// Deferred CoreAnimation commit returned by [`SoftwareRenderer`] so window callers can release
-    /// non-reentrant state locks before mutating `CALayer` / `CATransaction` state.
-    #[must_use = "deferred CALayer commit must be applied after releasing window locks"]
-    pub(crate) struct SoftwareLayerCommit(SoftwareLayerCommitOp);
-
-    impl SoftwareLayerCommit {
-        pub(crate) const fn noop() -> Self {
-            Self(SoftwareLayerCommitOp::Noop)
-        }
-
-        fn set_opaque(layer: Retained<CALayer>, opaque: bool) -> Self {
-            Self(SoftwareLayerCommitOp::SetOpaque { layer, opaque })
-        }
-
-        fn present(
-            layer: Retained<CALayer>,
-            surface: CFRetained<IOSurfaceRef>,
-            opaque_update: Option<bool>,
-            presents_with_transaction: bool,
-        ) -> Self {
-            Self(SoftwareLayerCommitOp::Present {
-                layer,
-                surface,
-                opaque_update,
-                presents_with_transaction,
-            })
-        }
-
-        fn clear(layer: Retained<CALayer>) -> Self {
-            Self(SoftwareLayerCommitOp::Clear { layer })
-        }
-
-        pub(crate) const fn is_noop(&self) -> bool {
-            matches!(self.0, SoftwareLayerCommitOp::Noop)
-        }
-
-        pub(crate) fn commit(self) {
-            match self.0 {
-                SoftwareLayerCommitOp::Noop => {}
-                SoftwareLayerCommitOp::SetOpaque { layer, opaque } => {
-                    layer.setOpaque(opaque);
-                }
-                SoftwareLayerCommitOp::Present {
-                    layer,
-                    surface,
-                    opaque_update,
-                    presents_with_transaction,
-                } => {
-                    let plan = plan_software_layer_commit(presents_with_transaction, opaque_update);
-                    if let Some(opaque) = plan.opaque {
-                        layer.setOpaque(opaque);
-                    }
-                    CATransaction::begin();
-                    CATransaction::setDisableActions(plan.disable_actions);
-                    // Clearing `contents` before re-assigning forces CoreAnimation to commit
-                    // refreshed pixel contents even when the same `IOSurface` handle is reused.
-                    // SAFETY: `IOSurfaceRef` is toll-free bridged to ObjC `IOSurface`, valid as
-                    // `CALayer.contents`, and `surface` stays retained across the call.
-                    unsafe {
-                        if plan.clear_contents_before_set {
-                            layer.setContents(None);
-                        }
-                        if plan.set_contents {
-                            let contents: &AnyObject =
-                                &*CFRetained::as_ptr(&surface).as_ptr().cast::<AnyObject>();
-                            layer.setContents(Some(contents));
-                        }
-                    }
-                    CATransaction::commit();
-                    debug_assert!(
-                        !plan.flush_transaction,
-                        "software CALayer commits must never call CATransaction::flush()"
-                    );
-                }
-                SoftwareLayerCommitOp::Clear { layer } => {
-                    let plan = plan_software_clear_commit();
-                    CATransaction::begin();
-                    CATransaction::setDisableActions(plan.disable_actions);
-                    // SAFETY: Clearing `CALayer.contents` releases WindowServer's reference to
-                    // any active `IOSurface` without triggering a synchronous display-cycle flush.
-                    unsafe {
-                        if plan.clear_contents_before_set {
-                            layer.setContents(None);
-                        }
-                    }
-                    CATransaction::commit();
-                    debug_assert!(
-                        !plan.flush_transaction,
-                        "software CALayer clears must never call CATransaction::flush()"
-                    );
-                }
-            }
-        }
-    }
 
     struct SendIoSurface(CFRetained<IOSurfaceRef>);
 
@@ -665,7 +542,6 @@ mod apple_impl {
         atlas: Arc<CpuAtlas>,
         opaque: bool,
         shows_native_views: bool,
-        presents_with_transaction: bool,
         drawable_size: Size<DevicePixels>,
     }
 
@@ -696,7 +572,6 @@ mod apple_impl {
                 atlas: Arc::new(CpuAtlas::new()),
                 opaque: !transparent,
                 shows_native_views: false,
-                presents_with_transaction: false,
                 drawable_size: size(DevicePixels(0), DevicePixels(0)),
             })
         }
@@ -717,12 +592,10 @@ mod apple_impl {
             &self.atlas
         }
 
-        pub(crate) fn presents_with_transaction(&self) -> bool {
-            self.presents_with_transaction
-        }
-
-        pub(crate) fn set_presents_with_transaction(&mut self, presents_with_transaction: bool) {
-            self.presents_with_transaction = presents_with_transaction;
+        /// Software `CALayer.contents` updates always commit atomically with the active
+        /// CoreAnimation transaction.
+        pub(crate) const fn presents_with_transaction(&self) -> bool {
+            true
         }
 
         pub(crate) fn update_drawable_size(&mut self, new_size: Size<DevicePixels>) {
@@ -740,22 +613,25 @@ mod apple_impl {
                 .setOpaque(self.opaque && !self.shows_native_views);
         }
 
+        fn detach_layer_contents(&self) {
+            let sync = software_layer_sync(true);
+            CATransaction::begin();
+            CATransaction::setDisableActions(sync.disables_implicit_actions());
+            // SAFETY: Clearing `CALayer.contents` immediately releases WindowServer's reference
+            // to any displayed `IOSurface` without forcing a synchronous display-cycle flush.
+            unsafe {
+                self.layer.setContents(None);
+            }
+            CATransaction::commit();
+            debug_assert!(!sync.calls_catransaction_flush());
+        }
+
         /// Detaches `CALayer.contents` and drops all `IOSurface` backing buffers immediately when
         /// occluded (window hidden or covered), returning `true` upon becoming visible again so the
         /// window immediately paints a fresh frame without keeping hidden surfaces resident.
         pub(crate) fn set_occluded(&mut self, occluded: bool) -> bool {
-            let (needs_redraw, commit) = self.set_occluded_deferred(occluded);
-            commit.commit();
-            needs_redraw
-        }
-
-        /// Performs occlusion pool/cache updates without touching CoreAnimation directly, returning
-        /// a deferred [`SoftwareLayerCommit`] to execute after releasing window locks.
-        pub(crate) fn set_occluded_deferred(
-            &mut self,
-            occluded: bool,
-        ) -> (bool, SoftwareLayerCommit) {
             if occluded {
+                self.detach_layer_contents();
                 {
                     let mut pool = self.pool.lock();
                     pool.occluded = true;
@@ -765,7 +641,7 @@ mod apple_impl {
                 let _ = self
                     .atlas
                     .trim_shared_glyphs(gpui_swrast::OCCLUDED_SHARED_GLYPH_TARGET_BYTES);
-                return (false, SoftwareLayerCommit::clear(self.layer.clone()));
+                return false;
             }
 
             let lost_shown = {
@@ -782,20 +658,14 @@ mod apple_impl {
             if lost_shown {
                 self.rasterizer.reset_frame_cache();
             }
-            (lost_shown, SoftwareLayerCommit::noop())
+            lost_shown
         }
 
         pub(crate) fn destroy(&mut self) {
-            self.destroy_deferred().commit();
-        }
-
-        /// Clears backing pools and caches without touching CoreAnimation directly, returning a
-        /// deferred [`SoftwareLayerCommit`] to detach `CALayer.contents` outside window locks.
-        pub(crate) fn destroy_deferred(&mut self) -> SoftwareLayerCommit {
+            self.detach_layer_contents();
             self.pool.lock().clear();
             self.rasterizer.reset_frame_cache();
             self.atlas.clear();
-            SoftwareLayerCommit::clear(self.layer.clone())
         }
 
         fn resolved_drawable_size(&self) -> Size<DevicePixels> {
@@ -811,30 +681,18 @@ mod apple_impl {
         }
 
         pub(crate) fn draw(&mut self, scene: &Scene) {
-            self.draw_deferred(scene).commit();
-        }
-
-        /// Rasterizes `scene` into an `IOSurface` and returns a deferred [`SoftwareLayerCommit`]
-        /// so the caller can release window state locks before updating `CALayer` / `CATransaction`.
-        pub(crate) fn draw_deferred(&mut self, scene: &Scene) -> SoftwareLayerCommit {
             let viewport_size = self.resolved_drawable_size();
             let width = viewport_size.width.0.max(0) as u32;
             let height = viewport_size.height.0.max(0) as u32;
             if width == 0 || height == 0 {
-                return SoftwareLayerCommit::noop();
+                return;
             }
 
             let shows_native_views = !scene.native_views.is_empty();
-            let opaque_update = if shows_native_views != self.shows_native_views {
+            if shows_native_views != self.shows_native_views {
                 self.shows_native_views = shows_native_views;
-                Some(self.opaque && !shows_native_views)
-            } else {
-                None
-            };
-            let early_commit = |layer: &Retained<CALayer>| match opaque_update {
-                Some(opaque) => SoftwareLayerCommit::set_opaque(layer.clone(), opaque),
-                None => SoftwareLayerCommit::noop(),
-            };
+                self.layer.setOpaque(self.opaque && !shows_native_views);
+            }
             let transparent = !self.opaque || shows_native_views;
 
             let diff =
@@ -856,7 +714,7 @@ mod apple_impl {
                         .is_some_and(|slot| !slot.purgeable);
 
                 if diff == SceneDiff::Unchanged && shown_valid {
-                    return early_commit(&self.layer);
+                    return;
                 }
 
                 let elapsed_since_present = pool.last_present.map(|t| t.elapsed());
@@ -883,7 +741,7 @@ mod apple_impl {
                 } else {
                     let Some(acquired) = pool.acquire() else {
                         log::warn!("gpui_apple: unable to acquire IOSurface ({width}x{height})");
-                        return early_commit(&self.layer);
+                        return;
                     };
                     (acquired, false)
                 };
@@ -908,7 +766,7 @@ mod apple_impl {
                 );
                 self.pool.lock().remove_slot(index);
                 self.rasterizer.reset_frame_cache();
-                return early_commit(&self.layer);
+                return;
             }
 
             let base_ptr = surface_ref.base_address().as_ptr().cast::<u32>();
@@ -917,7 +775,7 @@ mod apple_impl {
                 unsafe {
                     surface_ref.unlock(IOSurfaceLockOptions::empty(), ptr::null_mut());
                 }
-                return early_commit(&self.layer);
+                return;
             };
             if !base_ptr.is_aligned() {
                 // SAFETY: Matches the successful `lock` above.
@@ -925,7 +783,7 @@ mod apple_impl {
                     surface_ref.unlock(IOSurfaceLockOptions::empty(), ptr::null_mut());
                 }
                 log::error!("gpui_apple: IOSurface base address is not u32-aligned");
-                return early_commit(&self.layer);
+                return;
             }
 
             // SAFETY: The surface is locked for CPU writes, `base_ptr` is aligned and valid for
@@ -960,6 +818,23 @@ mod apple_impl {
                 surface_ref.unlock(IOSurfaceLockOptions::empty(), ptr::null_mut());
             }
 
+            let sync = software_layer_sync(true);
+            CATransaction::begin();
+            CATransaction::setDisableActions(sync.disables_implicit_actions());
+            // Clearing `contents` before re-assigning forces CoreAnimation to commit refreshed
+            // pixel contents even when the same `IOSurface` handle is reused.
+            // SAFETY: `IOSurfaceRef` is toll-free bridged to ObjC `IOSurface`, valid as
+            // `CALayer.contents`, and `surface_ref` stays retained across the call.
+            unsafe {
+                let contents: &AnyObject = &*CFRetained::as_ptr(&surface_ref)
+                    .as_ptr()
+                    .cast::<AnyObject>();
+                self.layer.setContents(None);
+                self.layer.setContents(Some(contents));
+            }
+            CATransaction::commit();
+            debug_assert!(!sync.calls_catransaction_flush());
+
             self.rasterizer.commit_planned_frame();
             {
                 let mut pool = self.pool.lock();
@@ -977,13 +852,6 @@ mod apple_impl {
                 }
             }
             schedule_idle_reclaim(&self.pool, PURGEABLE_IDLE);
-
-            SoftwareLayerCommit::present(
-                self.layer.clone(),
-                surface_ref,
-                opaque_update,
-                self.presents_with_transaction,
-            )
         }
 
         #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
@@ -1034,7 +902,7 @@ mod apple_impl {
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-pub(crate) use apple_impl::{SoftwareLayerCommit, SoftwareRenderer};
+pub(crate) use apple_impl::SoftwareRenderer;
 
 #[cfg(test)]
 mod tests {
@@ -1246,23 +1114,15 @@ mod tests {
     }
 
     #[test]
-    fn counterexample_presents_with_transaction_never_flushes_catransaction() {
-        // Reproduces the windowDidBecomeKey:/displayLayer: path where `presents_with_transaction`
-        // is true while AppKit holds display-cycle cursor tracking state. Calling
-        // `CATransaction::flush()` here synchronously re-entered `resetCursorRects` and
-        // self-deadlocked on `MacWindowState`'s non-reentrant mutex.
-        let plan = plan_software_layer_commit(true, None);
-        assert!(!plan.flush_transaction);
-        assert!(plan.disable_actions);
-        assert!(plan.clear_contents_before_set);
-        assert!(plan.set_contents);
-        assert_eq!(plan.opaque, None);
-
-        let clear = plan_software_clear_commit();
-        assert!(!clear.flush_transaction);
-        assert!(clear.disable_actions);
-        assert!(clear.clear_contents_before_set);
-        assert!(!clear.set_contents);
+    fn counterexample_software_renderer_always_uses_implicit_transaction_without_flush() {
+        // Reproduces the windowDidBecomeKey:/displayLayer: path where synchronous transaction
+        // presentation is requested while AppKit holds display-cycle cursor tracking state.
+        // Software `CALayer.contents` commits must stay on the active implicit transaction and
+        // never call `CATransaction::flush()`.
+        let sync = software_layer_sync(true);
+        assert_eq!(sync, SoftwareLayerSync::ImplicitTransaction);
+        assert!(sync.disables_implicit_actions());
+        assert!(!sync.calls_catransaction_flush());
     }
 
     #[test]
@@ -1307,19 +1167,12 @@ mod tests {
     }
 
     #[test]
-    fn property_software_layer_commit_plan_never_flushes_across_all_state_combinations() {
-        for presents_with_transaction in [false, true] {
-            for opaque_update in [None, Some(false), Some(true)] {
-                let plan = plan_software_layer_commit(presents_with_transaction, opaque_update);
-                assert!(
-                    !plan.flush_transaction,
-                    "flush_transaction must remain false for presents={presents_with_transaction}, opaque={opaque_update:?}"
-                );
-                assert!(plan.disable_actions);
-                assert!(plan.clear_contents_before_set);
-                assert!(plan.set_contents);
-                assert_eq!(plan.opaque, opaque_update);
-            }
+    fn property_software_transaction_sync_never_requests_explicit_flush() {
+        for requested_transaction_sync in [false, true] {
+            let sync = software_layer_sync(requested_transaction_sync);
+            assert_eq!(sync, SoftwareLayerSync::ImplicitTransaction);
+            assert!(sync.disables_implicit_actions());
+            assert!(!sync.calls_catransaction_flush());
         }
     }
 

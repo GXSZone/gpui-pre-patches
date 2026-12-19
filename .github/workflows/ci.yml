@@ -45,3 +45,4 @@ jobs:
         run: |
           cargo test -p gpui-pre-macos --features test-support --lib display_id_for_screen_handles_missing_metadata -- --nocapture
           cargo test -p gpui-pre-macos --features test-support --lib cursor_rect -- --nocapture
+          cargo test -p gpui-pre-macos --features test-support --lib disjoint_window_and_renderer_locks -- --nocapture

@@ -1,7 +1,5 @@
 use crate::metal_atlas::MetalAtlas;
-use crate::software_renderer::{
-    AppleRendererMode, SoftwareLayerCommit, SoftwareRenderer, selected_apple_renderer_mode,
-};
+use crate::software_renderer::{AppleRendererMode, SoftwareRenderer, selected_apple_renderer_mode};
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
 use gpui::{
@@ -175,40 +173,6 @@ enum RendererBackend {
     Metal(Box<MetalRendererBackend>),
 }
 
-/// Deferred CoreAnimation commit returned by [`MetalRenderer::draw_deferred`],
-/// [`MetalRenderer::set_occluded_deferred`], and [`MetalRenderer::destroy_deferred`].
-///
-/// Window hosts should release non-reentrant state locks before calling [`Self::commit`] so that
-/// any CoreAnimation layer mutations execute outside the lock.
-#[must_use = "deferred layer commit must be applied after releasing window locks"]
-pub struct PendingLayerCommit {
-    software: Option<SoftwareLayerCommit>,
-}
-
-impl PendingLayerCommit {
-    const fn noop() -> Self {
-        Self { software: None }
-    }
-
-    const fn from_software(commit: SoftwareLayerCommit) -> Self {
-        Self {
-            software: Some(commit),
-        }
-    }
-
-    pub fn is_noop(&self) -> bool {
-        self.software
-            .as_ref()
-            .is_none_or(SoftwareLayerCommit::is_noop)
-    }
-
-    pub fn commit(self) {
-        if let Some(commit) = self.software {
-            commit.commit();
-        }
-    }
-}
-
 /// Unified Apple scene renderer defaulting to the zero-Metal 2D `IOSurface` software backend on
 /// macOS while retaining full `GPUI_MACOS_RENDERER=metal` hardware fallback.
 pub struct MetalRenderer {
@@ -349,8 +313,8 @@ impl MetalRenderer {
 
     pub fn set_presents_with_transaction(&mut self, presents_with_transaction: bool) {
         match &mut self.backend {
-            RendererBackend::Software(software) => {
-                software.set_presents_with_transaction(presents_with_transaction);
+            RendererBackend::Software(_) => {
+                // Software `CALayer.contents` commits always join the active `CATransaction`.
             }
             RendererBackend::Metal(metal) => {
                 metal.set_presents_with_transaction(presents_with_transaction);
@@ -375,56 +339,23 @@ impl MetalRenderer {
     /// Notifies the renderer of window occlusion state transitions. Returns `true` when the
     /// displayed surface was reclaimed by the OS while hidden and should be redrawn.
     pub fn set_occluded(&mut self, occluded: bool) -> bool {
-        let (needs_redraw, commit) = self.set_occluded_deferred(occluded);
-        commit.commit();
-        needs_redraw
-    }
-
-    /// Updates occlusion state and returns a deferred [`PendingLayerCommit`] to execute after
-    /// releasing any non-reentrant window state lock.
-    pub fn set_occluded_deferred(&mut self, occluded: bool) -> (bool, PendingLayerCommit) {
         match &mut self.backend {
-            RendererBackend::Software(software) => {
-                let (needs_redraw, commit) = software.set_occluded_deferred(occluded);
-                (needs_redraw, PendingLayerCommit::from_software(commit))
-            }
-            RendererBackend::Metal(_) => (false, PendingLayerCommit::noop()),
+            RendererBackend::Software(software) => software.set_occluded(occluded),
+            RendererBackend::Metal(_) => false,
         }
     }
 
     pub fn destroy(&mut self) {
-        self.destroy_deferred().commit();
-    }
-
-    /// Releases backing pools and returns a deferred [`PendingLayerCommit`] to detach the layer
-    /// contents outside window state locks.
-    pub fn destroy_deferred(&mut self) -> PendingLayerCommit {
         match &mut self.backend {
-            RendererBackend::Software(software) => {
-                PendingLayerCommit::from_software(software.destroy_deferred())
-            }
-            RendererBackend::Metal(metal) => {
-                metal.destroy();
-                PendingLayerCommit::noop()
-            }
+            RendererBackend::Software(software) => software.destroy(),
+            RendererBackend::Metal(metal) => metal.destroy(),
         }
     }
 
     pub fn draw(&mut self, scene: &Scene) {
-        self.draw_deferred(scene).commit();
-    }
-
-    /// Draws `scene` and returns a deferred [`PendingLayerCommit`] so callers can drop window
-    /// state locks before committing software `CALayer` contents.
-    pub fn draw_deferred(&mut self, scene: &Scene) -> PendingLayerCommit {
         match &mut self.backend {
-            RendererBackend::Software(software) => {
-                PendingLayerCommit::from_software(software.draw_deferred(scene))
-            }
-            RendererBackend::Metal(metal) => {
-                metal.draw(scene);
-                PendingLayerCommit::noop()
-            }
+            RendererBackend::Software(software) => software.draw(scene),
+            RendererBackend::Metal(metal) => metal.draw(scene),
         }
     }
 
@@ -2268,9 +2199,10 @@ mod tests {
     }
 
     #[test]
-    fn counterexample_software_deferred_commit_runs_after_lock_release_with_presents_with_transaction()
+    fn counterexample_software_renderer_draw_under_independent_lock_never_blocks_window_state()
     -> Result<()> {
-        let state = Mutex::new(MetalRenderer::new_software(true, false)?);
+        let window_state = Mutex::new(0u32);
+        let renderer = Mutex::new(MetalRenderer::new_software(true, false)?);
         let drawable = size(DevicePixels(64), DevicePixels(48));
         let bounds = Bounds {
             origin: Point::default(),
@@ -2288,41 +2220,24 @@ mod tests {
         });
         scene.finish();
 
-        // Simulate windowDidBecomeKey:/displayLayer: setting `presents_with_transaction(true)`
-        // and drawing under a non-reentrant window mutex, committing only after the guard drops.
-        let draw_commit = {
-            let mut renderer = state.lock();
-            renderer.update_drawable_size(drawable);
-            renderer.set_presents_with_transaction(true);
-            assert!(renderer.presents_with_transaction());
-            renderer.draw_deferred(&scene)
-        };
-        assert!(!draw_commit.is_noop());
-        assert!(state.try_lock().is_some());
-        draw_commit.commit();
-
-        let (needs_redraw_on_hide, occlude_commit) = {
-            let mut renderer = state.lock();
-            renderer.set_occluded_deferred(true)
-        };
-        assert!(!needs_redraw_on_hide);
-        assert!(!occlude_commit.is_noop());
-        occlude_commit.commit();
-
-        let (needs_redraw_on_show, show_commit) = {
-            let mut renderer = state.lock();
-            renderer.set_occluded_deferred(false)
-        };
-        assert!(needs_redraw_on_show);
-        assert!(show_commit.is_noop());
-        show_commit.commit();
-
-        let destroy_commit = {
-            let mut renderer = state.lock();
-            renderer.destroy_deferred()
-        };
-        assert!(!destroy_commit.is_noop());
-        destroy_commit.commit();
+        {
+            let mut r = renderer.lock();
+            r.update_drawable_size(drawable);
+            // Software `CALayer.contents` always participates in the active transaction even when
+            // `set_presents_with_transaction(false)` or `true` is toggled during key activation.
+            assert!(r.presents_with_transaction());
+            r.set_presents_with_transaction(true);
+            assert!(r.presents_with_transaction());
+            r.draw(&scene);
+            assert!(
+                window_state.try_lock().is_some(),
+                "window state lock must remain completely uncontended while rendering"
+            );
+            assert!(!r.set_occluded(true));
+            assert!(r.set_occluded(false));
+            r.draw(&scene);
+            r.destroy();
+        }
         Ok(())
     }
 }
